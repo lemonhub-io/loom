@@ -35,11 +35,11 @@ Copy. Softmax over the last `W` tokens only, with a learned bias on distance (`0
 
 ## Cache
 
-`forward(token_ids, cache)` scans `step`. Per layer: conv tail, fast matrix, window keys and values, slots, recency, and a length. The cache also keeps a token counter so recency stays aligned across chunks. Size does not depend on `T`.
+`forward(token_ids, cache)` runs one chunk per layer. Projections, the convolution, the window softmax, the gates, and the FFN are matrix multiplies over the chunk. The fast matrix and the slot bank are still applied in token order, because each step reads the previous matrix. Per layer the cache is the conv tail, the fast matrix, the window keys and values, the slots, recency, and a length, plus a token counter. Size does not depend on `T`.
 
 One length is shared by the whole batch. Ragged batches are outside this prototype.
 
-A later chunk started from the returned cache matches the same tokens run in one call. A chunkwise kernel of the gated delta rule has to match this scan.
+A later chunk started from the returned cache matches the same tokens run in one call. The scan order is that contract.
 
 ## Cost
 
@@ -53,7 +53,7 @@ Residual stream and SwiGLU from the Transformer. Local strand is a plain causal 
 
 ## Not in this prototype
 
-No training loop and no parallel scan. `forward` is the reference.
+No training loop. The matrix recurrence is still sequential; a parallel scan has to match that order.
 
 ## Check
 

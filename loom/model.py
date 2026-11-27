@@ -13,7 +13,9 @@ k and q are unit vectors. The slot bank is written only on a fast miss:
     p = sigmoid(4 * (rel - 0.5))
 
 The least-recently written slot takes the binding (k, v). Window tokens and
-slots never share a softmax. ``forward`` is a scan of ``step``.
+slots never share a softmax. Projections, convolution, the window, and the
+FFN run on the whole chunk. The matrix and the slots stay a token-order scan
+so a later chunk matches one full pass.
 """
 
 from __future__ import annotations
@@ -82,12 +84,14 @@ class LocalStrand(nn.Module):
     def init_cache(self, batch: int, device: torch.device, dtype: torch.dtype) -> Tensor:
         return torch.zeros(batch, self.kernel - 1, self.dw.in_channels, device=device, dtype=dtype)
 
-    def step(self, x: Tensor, cache: Tensor) -> tuple[Tensor, Tensor]:
-        window = torch.cat([cache, x.unsqueeze(1)], dim=1)
-        # Window length is the kernel, so this is one causal output.
-        # Call the module: F.conv1d defaults groups to 1 and drops the depthwise grouping.
-        y = self.dw(window.transpose(1, 2)).squeeze(-1)
-        return self.pw(F.silu(y)), window[:, 1:]
+    def chunk(self, x: Tensor, cache: Tensor) -> tuple[Tensor, Tensor]:
+        # ``cache`` is the previous K-1 normalized inputs, so the left edge
+        # matches stepping one token at a time. Grouped conv lives on the module.
+        seq = torch.cat([cache, x], dim=1)
+        y = self.dw(seq.transpose(1, 2)).transpose(1, 2)
+        keep = self.kernel - 1
+        new_cache = seq[:, -keep:] if keep else seq[:, :0]
+        return self.pw(F.silu(y)), new_cache
 
 
 class MemoryStrand(nn.Module):
@@ -139,76 +143,105 @@ class MemoryStrand(nn.Module):
         recency = torch.zeros(batch, self.n_heads, self.n_slots, device=device, dtype=dtype)
         return state, k, v, slots_k, slots_v, recency
 
-    def _append(self, cache: Tensor, token: Tensor, length: int) -> tuple[Tensor, int]:
-        token = token.unsqueeze(1)
-        if length < self.window:
-            cache = torch.cat([cache[:, :length], token, cache[:, length + 1 :]], dim=1)
-            return cache, length + 1
-        return torch.cat([cache[:, 1:], token], dim=1), length
+    def project(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+        batch, time, _ = x.shape
+        qkv = self.qkv(x).view(batch, time, 3, self.n_heads, self.d_head)
+        q, k, v = qkv.unbind(dim=2)
+        q = F.normalize(q, dim=-1)
+        k = F.normalize(k, dim=-1)
+        raw = self.rates(x).view(batch, time, 2, self.n_heads)
+        beta = torch.sigmoid(raw[:, :, 0])
+        gamma = torch.exp(-F.softplus(raw[:, :, 1]))
+        return q, k, v, beta, gamma
 
-    def step(
+    def window_read(
+        self, q: Tensor, k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, length: int
+    ) -> Tensor:
+        """Causal window over the stored prefix plus this chunk.
+
+        Valid tokens sit on the right of each width-W row. Distance 0 is that
+        rightmost column, so one bias vector lines up for every length.
+        """
+        prefix_k = k_cache[:, :length]
+        prefix_v = v_cache[:, :length]
+        keys = torch.cat([prefix_k, k], dim=1)
+        values = torch.cat([prefix_v, v], dim=1)
+        width = self.window
+        if width > 1:
+            pad = keys.new_zeros(keys.shape[0], width - 1, keys.shape[2], keys.shape[3])
+            keys = torch.cat([pad, keys], dim=1)
+            values = torch.cat([pad, values], dim=1)
+        time = q.shape[1]
+        key_windows = keys.unfold(1, width, 1)[:, length : length + time]
+        value_windows = values.unfold(1, width, 1)[:, length : length + time]
+        scores = torch.einsum("bthd,bthdw->bthw", q, key_windows) * self.attn_scale
+        distances = torch.arange(width - 1, -1, -1, device=q.device)
+        scores = scores + self.rel_bias[distances].view(1, 1, 1, width)
+        n_valid = (length + torch.arange(time, device=q.device) + 1).clamp(max=width)
+        invalid = torch.arange(width, device=q.device).view(1, 1, 1, width) < (width - n_valid).view(1, time, 1, 1)
+        scores = scores.masked_fill(invalid, -1e9)
+        weights = torch.softmax(scores, dim=-1)
+        return torch.einsum("bthw,bthdw->bthd", weights, value_windows)
+
+    def store_window(
+        self, k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, length: int
+    ) -> tuple[Tensor, Tensor, int]:
+        keys = torch.cat([k_cache[:, :length], k], dim=1)
+        values = torch.cat([v_cache[:, :length], v], dim=1)
+        count = keys.shape[1]
+        width = self.window
+        if count >= width:
+            return keys[:, -width:], values[:, -width:], width
+        pad = width - count
+        zeros_k = keys.new_zeros(keys.shape[0], pad, keys.shape[2], keys.shape[3])
+        zeros_v = values.new_zeros(values.shape[0], pad, values.shape[2], values.shape[3])
+        return torch.cat([keys, zeros_k], dim=1), torch.cat([values, zeros_v], dim=1), count
+
+    def scan(
         self,
-        x: Tensor,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        beta: Tensor,
+        gamma: Tensor,
         state: Tensor,
-        k_cache: Tensor,
-        v_cache: Tensor,
-        length: int,
         slots_k: Tensor,
         slots_v: Tensor,
         recency: Tensor,
-        t: int,
-    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, int, Tensor, Tensor, Tensor]:
-        batch = x.shape[0]
-        qkv = self.qkv(x).view(batch, 3, self.n_heads, self.d_head)
-        q, k, v = qkv.unbind(dim=1)
-        q = F.normalize(q, dim=-1)
-        k = F.normalize(k, dim=-1)
+        step0: int,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+        """Token order. Read the decayed matrix before writing the new binding."""
+        fast_steps: list[Tensor] = []
+        slot_steps: list[Tensor] = []
+        for i in range(q.shape[1]):
+            query, key, value = q[:, i], k[:, i], v[:, i]
+            state = gamma[:, i, :, None, None] * state
+            both = torch.matmul(state, torch.stack([query, key], dim=-1))
+            fast, predicted = both.unbind(dim=-1)
+            miss = (predicted - value).norm(dim=-1) / (value.norm(dim=-1) + 1e-6)
+            promote = torch.sigmoid(self.promote_alpha * (miss - self.promote_tau))
+            error = predicted - value
+            state = state - beta[:, i, :, None, None] * error.unsqueeze(-1) * key.unsqueeze(-2)
 
-        raw = self.rates(x).view(batch, 2, self.n_heads)
-        beta = torch.sigmoid(raw[:, 0])
-        gamma = torch.exp(-F.softplus(raw[:, 1]))
+            occupied = recency > 0
+            slot_scores = torch.einsum("bhd,bhmd->bhm", query, slots_k) * self.attn_scale
+            empty = ~occupied.any(dim=-1, keepdim=True)
+            slot_scores = slot_scores.masked_fill(~occupied, -1e9)
+            slot_scores = torch.where(empty, torch.zeros_like(slot_scores), slot_scores)
+            slot_attn = torch.softmax(slot_scores, dim=-1) * (~empty).to(slot_scores.dtype)
+            fast_steps.append(fast)
+            slot_steps.append(torch.einsum("bhm,bhmd->bhd", slot_attn, slots_v))
 
-        # Forget, then read. The current binding is written for later tokens.
-        state = gamma[:, :, None, None] * state
-        fast = torch.einsum("bhij,bhj->bhi", state, q)
-        predicted = torch.einsum("bhij,bhj->bhi", state, k)
-        miss = (predicted - v).norm(dim=-1) / (v.norm(dim=-1) + 1e-6)
-        promote = torch.sigmoid(self.promote_alpha * (miss - self.promote_tau))
-        outer = predicted - v
-        state = state - beta[:, :, None, None] * outer.unsqueeze(-1) * k.unsqueeze(-2)
-
-        # Same length for keys and values, or a full window shifts them apart.
-        k_cache, new_length = self._append(k_cache, k, length)
-        v_cache, _ = self._append(v_cache, v, length)
-        length = new_length
-        window_scores = torch.einsum("bhd,blhd->bhl", q, k_cache[:, :length]) * self.attn_scale
-        distances = torch.arange(length - 1, -1, -1, device=x.device)
-        window_scores = window_scores + self.rel_bias[distances]
-        window_attn = torch.softmax(window_scores, dim=-1)
-        copied = torch.einsum("bhl,blhd->bhd", window_attn, v_cache[:, :length])
-
-        # Separate softmax: a slot is an evicted binding, not another token.
-        occupied = recency > 0
-        slot_scores = torch.einsum("bhd,bhmd->bhm", q, slots_k) * self.attn_scale
-        empty = ~occupied.any(dim=-1, keepdim=True)
-        slot_scores = slot_scores.masked_fill(~occupied, -1e9)
-        slot_scores = torch.where(empty, torch.zeros_like(slot_scores), slot_scores)
-        slot_attn = torch.softmax(slot_scores, dim=-1) * (~empty).to(slot_scores.dtype)
-        recalled = torch.einsum("bhm,bhmd->bhd", slot_attn, slots_v)
-
-        state_y = self.state_out(fast.reshape(batch, -1))
-        copy_y = self.copy_out((copied + recalled).reshape(batch, -1))
-
-        victim = recency.argmin(dim=-1)
-        mask = F.one_hot(victim, self.n_slots).to(dtype=x.dtype)
-        strength = promote.unsqueeze(-1) * mask
-        keep = 1.0 - strength.unsqueeze(-1)
-        slots_k = keep * slots_k + strength.unsqueeze(-1) * k.unsqueeze(-2)
-        slots_v = keep * slots_v + strength.unsqueeze(-1) * v.unsqueeze(-2)
-        slots_k = F.normalize(slots_k, dim=-1)
-        touch = strength.detach()
-        recency = (1.0 - touch) * recency + touch * float(t)
-        return state_y, copy_y, state, k_cache, v_cache, length, slots_k, slots_v, recency
+            victim = recency.argmin(dim=-1)
+            mask = F.one_hot(victim, self.n_slots).to(dtype=q.dtype)
+            strength = promote.unsqueeze(-1) * mask
+            keep = 1.0 - strength.unsqueeze(-1)
+            slots_k = keep * slots_k + strength.unsqueeze(-1) * key.unsqueeze(-2)
+            slots_v = keep * slots_v + strength.unsqueeze(-1) * value.unsqueeze(-2)
+            slots_k = F.normalize(slots_k, dim=-1)
+            touch = strength.detach()
+            recency = (1.0 - touch) * recency + touch * float(step0 + i + 1)
+        return torch.stack(fast_steps, dim=1), torch.stack(slot_steps, dim=1), state, slots_k, slots_v, recency
 
 
 class LoomBlock(nn.Module):
@@ -237,36 +270,23 @@ class LoomBlock(nn.Module):
             recency=recency,
         )
 
-    def step(self, x: Tensor, cache: LayerCache, t: int) -> tuple[Tensor, LayerCache]:
+    def chunk(self, x: Tensor, cache: LayerCache, step0: int) -> tuple[Tensor, LayerCache]:
         normed = self.norm_mix(x)
-        local_y, conv = self.local.step(normed, cache.conv)
-        (
-            state_y,
-            copy_y,
-            state,
-            k,
-            v,
-            length,
-            slots_k,
-            slots_v,
-            recency,
-        ) = self.memory.step(
-            normed,
-            cache.state,
-            cache.k,
-            cache.v,
-            cache.length,
-            cache.slots_k,
-            cache.slots_v,
-            cache.recency,
-            t,
+        local_y, conv = self.local.chunk(normed, cache.conv)
+        q, k, v, beta, gamma = self.memory.project(normed)
+        copied = self.memory.window_read(q, k, v, cache.k, cache.v, cache.length)
+        fast, recalled, state, slots_k, slots_v, recency = self.memory.scan(
+            q, k, v, beta, gamma, cache.state, cache.slots_k, cache.slots_v, cache.recency, step0
         )
+        k_cache, v_cache, length = self.memory.store_window(k, v, cache.k, cache.v, cache.length)
+        state_y = self.memory.state_out(fast.reshape(x.shape[0], x.shape[1], -1))
+        copy_y = self.memory.copy_out((copied + recalled).reshape(x.shape[0], x.shape[1], -1))
         gates = torch.sigmoid(self.gate(normed))
-        mixed = gates[:, 0:1] * local_y + gates[:, 1:2] * state_y + gates[:, 2:3] * copy_y
-        x = x + mixed
-        x = x + self.ffn(self.norm_ffn(x))
-        updated = LayerCache(conv, state, k, v, length, slots_k, slots_v, recency)
-        return x, updated
+        mixed = gates[..., 0:1] * local_y + gates[..., 1:2] * state_y + gates[..., 2:3] * copy_y
+        y = x + mixed
+        y = y + self.ffn(self.norm_ffn(y))
+        updated = LayerCache(conv, state, k_cache, v_cache, length, slots_k, slots_v, recency)
+        return y, updated
 
 
 class Loom(nn.Module):
@@ -295,16 +315,9 @@ class Loom(nn.Module):
         elif cache.layers[0].state.shape[0] != batch:
             raise ValueError("cache batch does not match token_ids")
         hidden = self.embed(token_ids)
-        outputs: list[Tensor] = []
-        layers = cache.layers
-        for i in range(time):
-            x = hidden[:, i]
-            updated: list[LayerCache] = []
-            t = cache.step + i + 1
-            for layer, layer_cache in zip(self.layers, layers):
-                x, layer_cache = layer.step(x, layer_cache, t)
-                updated.append(layer_cache)
-            layers = updated
-            outputs.append(x)
-        logits = self.head(self.norm(torch.stack(outputs, dim=1)))
+        layers: list[LayerCache] = []
+        for layer, layer_cache in zip(self.layers, cache.layers):
+            hidden, layer_cache = layer.chunk(hidden, layer_cache, cache.step)
+            layers.append(layer_cache)
+        logits = self.head(self.norm(hidden))
         return logits, LoomCache(layers, cache.step + time)
