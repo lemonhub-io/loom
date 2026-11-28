@@ -48,8 +48,8 @@ def collate(
     out_loss = torch.zeros(rows, width, dtype=torch.bool)
     for row, (start, end) in enumerate(spans):
         n = end - start
-        out_tokens[row, :n] = tokens[start:end].to(torch.long)
-        out_loss[row, :n] = loss[start:end].to(torch.bool)
+        out_tokens[row, :n].copy_(tokens[start:end])
+        out_loss[row, :n].copy_(loss[start:end])
     return out_tokens, out_loss, lengths
 
 
@@ -63,10 +63,10 @@ def iter_batches(root: Path, split: str, batch_episodes: int, seed: int):
         n = int(offsets.numel()) - 1
         order = list(range(n))
         rng.shuffle(order)
+        lengths = (offsets[1:] - offsets[:-1]).tolist()
         buckets: dict[int, list[int]] = {}
         for index in order:
-            length = int(offsets[index + 1] - offsets[index])
-            buckets.setdefault(length // 16, []).append(index)
+            buckets.setdefault(lengths[index] // 16, []).append(index)
         groups: list[list[int]] = []
         for indices in buckets.values():
             for start in range(0, len(indices), batch_episodes):

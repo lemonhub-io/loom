@@ -16,7 +16,10 @@ _FAILED = False
 _ERR: Exception | None = None
 
 _CPP = r"""
-#include <torch/extension.h>
+#include <ATen/ATen.h>
+#include <ATen/Parallel.h>
+#include <torch/csrc/utils/pybind.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -36,7 +39,7 @@ struct ScanSizes {
   int64_t B, T, H, Dh, M;
 };
 
-static ScanSizes sizes_of(const torch::Tensor& q, const torch::Tensor& slots) {
+static ScanSizes sizes_of(const at::Tensor& q, const at::Tensor& slots) {
   ScanSizes s;
   s.B = q.size(0);
   s.T = q.size(1);
@@ -47,10 +50,10 @@ static ScanSizes sizes_of(const torch::Tensor& q, const torch::Tensor& slots) {
 }
 
 static void check_forward(
-    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
-    const torch::Tensor& beta, const torch::Tensor& gamma, const torch::Tensor& state,
-    const torch::Tensor& slots_k, const torch::Tensor& slots_v, const torch::Tensor& recency) {
-  TORCH_CHECK(q.is_contiguous() && q.dtype() == torch::kFloat32 && q.dim() == 4, "q");
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& beta, const at::Tensor& gamma, const at::Tensor& state,
+    const at::Tensor& slots_k, const at::Tensor& slots_v, const at::Tensor& recency) {
+  TORCH_CHECK(q.is_contiguous() && q.dtype() == at::kFloat && q.dim() == 4, "q");
   TORCH_CHECK(k.dim() == 4 && v.dim() == 4, "k/v");
   TORCH_CHECK(k.size(0) == q.size(0) && k.size(1) == q.size(1) && k.size(2) == q.size(2) && k.size(3) == q.size(3), "k");
   TORCH_CHECK(v.size(0) == q.size(0) && v.size(1) == q.size(1) && v.size(2) == q.size(2) && v.size(3) == q.size(3), "v");
@@ -69,24 +72,28 @@ static void check_forward(
       "contiguous");
 }
 
-std::vector<torch::Tensor> scan_forward(
-    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor beta, torch::Tensor gamma,
-    torch::Tensor state, torch::Tensor slots_k, torch::Tensor slots_v, torch::Tensor recency,
-    int64_t step0, double alpha, double tau, double scale) {
+std::vector<at::Tensor> scan_forward(
+    at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor beta, at::Tensor gamma,
+    at::Tensor state, at::Tensor slots_k, at::Tensor slots_v, at::Tensor recency,
+    int64_t step0, double alpha, double tau, double scale, bool save_history) {
   check_forward(q, k, v, beta, gamma, state, slots_k, slots_v, recency);
   auto sz = sizes_of(q, slots_k);
   const int64_t B = sz.B, T = sz.T, H = sz.H, Dh = sz.Dh, M = sz.M;
   auto opts = q.options();
-  auto fast = torch::empty({B, T, H, Dh}, opts);
-  auto recalled = torch::empty({B, T, H, Dh}, opts);
-  auto state_out = torch::empty_like(state);
-  auto sk_out = torch::empty_like(slots_k);
-  auto sv_out = torch::empty_like(slots_v);
-  auto rec_out = torch::empty_like(recency);
-  auto state_seq = torch::empty({T, B, H, Dh, Dh}, opts);
-  auto sk_seq = torch::empty({T, B, H, M, Dh}, opts);
-  auto sv_seq = torch::empty({T, B, H, M, Dh}, opts);
-  auto rec_seq = torch::empty({T, B, H, M}, opts);
+  auto fast = at::empty({B, T, H, Dh}, opts);
+  auto recalled = at::empty({B, T, H, Dh}, opts);
+  auto state_out = at::empty_like(state);
+  auto sk_out = at::empty_like(slots_k);
+  auto sv_out = at::empty_like(slots_v);
+  auto rec_out = at::empty_like(recency);
+  at::Tensor state_seq, sk_seq, sv_seq, rec_seq;
+  if (save_history) {
+    // A worker owns one batch/head pair and traverses its history in token order.
+    state_seq = at::empty({B, H, T, Dh, Dh}, opts);
+    sk_seq = at::empty({B, H, T, M, Dh}, opts);
+    sv_seq = at::empty({B, H, T, M, Dh}, opts);
+    rec_seq = at::empty({B, H, T, M}, opts);
+  }
 
   const float* q_p = q.data_ptr<float>();
   const float* k_p = k.data_ptr<float>();
@@ -103,10 +110,10 @@ std::vector<torch::Tensor> scan_forward(
   float* sk_out_p = sk_out.data_ptr<float>();
   float* sv_out_p = sv_out.data_ptr<float>();
   float* rec_out_p = rec_out.data_ptr<float>();
-  float* state_seq_p = state_seq.data_ptr<float>();
-  float* sk_seq_p = sk_seq.data_ptr<float>();
-  float* sv_seq_p = sv_seq.data_ptr<float>();
-  float* rec_seq_p = rec_seq.data_ptr<float>();
+  float* state_seq_p = save_history ? state_seq.data_ptr<float>() : nullptr;
+  float* sk_seq_p = save_history ? sk_seq.data_ptr<float>() : nullptr;
+  float* sv_seq_p = save_history ? sv_seq.data_ptr<float>() : nullptr;
+  float* rec_seq_p = save_history ? rec_seq.data_ptr<float>() : nullptr;
   const float alpha_f = static_cast<float>(alpha);
   const float tau_f = static_cast<float>(tau);
   const float scale_f = static_cast<float>(scale);
@@ -133,13 +140,13 @@ std::vector<torch::Tensor> scan_forward(
         std::memcpy(SV.data(), sv_p + slot_off, sizeof(float) * M * Dh);
         std::memcpy(REC.data(), rec_p + rec_off, sizeof(float) * M);
         for (int64_t t = 0; t < T; ++t) {
-          const int64_t seq_s = ((t * B + b) * H + h) * Dh * Dh;
-          const int64_t seq_slot = ((t * B + b) * H + h) * M * Dh;
-          const int64_t seq_rec = ((t * B + b) * H + h) * M;
-          std::memcpy(state_seq_p + seq_s, S.data(), sizeof(float) * Dh * Dh);
-          std::memcpy(sk_seq_p + seq_slot, SK.data(), sizeof(float) * M * Dh);
-          std::memcpy(sv_seq_p + seq_slot, SV.data(), sizeof(float) * M * Dh);
-          std::memcpy(rec_seq_p + seq_rec, REC.data(), sizeof(float) * M);
+          if (save_history) {
+            const int64_t seq = bh * T + t;
+            std::memcpy(state_seq_p + seq * Dh * Dh, S.data(), sizeof(float) * Dh * Dh);
+            std::memcpy(sk_seq_p + seq * M * Dh, SK.data(), sizeof(float) * M * Dh);
+            std::memcpy(sv_seq_p + seq * M * Dh, SV.data(), sizeof(float) * M * Dh);
+            std::memcpy(rec_seq_p + seq * M, REC.data(), sizeof(float) * M);
+          }
 
           const int64_t tok = ((b * T + t) * H + h) * Dh;
           const float* qq = q_p + tok;
@@ -147,22 +154,18 @@ std::vector<torch::Tensor> scan_forward(
           const float* vv = v_p + tok;
           const float gam = gamma_p[(b * T + t) * H + h];
           const float bet = beta_p[(b * T + t) * H + h];
-          for (int64_t i = 0; i < Dh * Dh; ++i) S[i] *= gam;
-
           float* fast_t = fast_p + tok;
+          float nerr2 = 0.f, nv2 = 0.f;
           for (int64_t i = 0; i < Dh; ++i) {
             float fq = 0.f, fp = 0.f;
-            const float* row = S.data() + i * Dh;
+            float* row = S.data() + i * Dh;
+            for (int64_t j = 0; j < Dh; ++j) row[j] *= gam;
             for (int64_t j = 0; j < Dh; ++j) {
               fq += row[j] * qq[j];
               fp += row[j] * kk[j];
             }
             fast_t[i] = fq;
             err[i] = fp - vv[i];
-          }
-
-          float nerr2 = 0.f, nv2 = 0.f;
-          for (int64_t i = 0; i < Dh; ++i) {
             nerr2 += err[i] * err[i];
             nv2 += vv[i] * vv[i];
           }
@@ -244,25 +247,28 @@ std::vector<torch::Tensor> scan_forward(
       }
     });
   }
-  return {fast, recalled, state_out, sk_out, sv_out, rec_out, state_seq, sk_seq, sv_seq, rec_seq};
+  std::vector<at::Tensor> result{fast, recalled, state_out, sk_out, sv_out, rec_out};
+  if (save_history) {
+    result.insert(result.end(), {state_seq, sk_seq, sv_seq, rec_seq});
+  }
+  return result;
 }
 
-std::vector<torch::Tensor> scan_backward(
-    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor beta, torch::Tensor gamma,
-    torch::Tensor state_seq, torch::Tensor sk_seq, torch::Tensor sv_seq, torch::Tensor rec_seq,
-    torch::Tensor g_fast, torch::Tensor g_recalled, torch::Tensor g_state, torch::Tensor g_slots_k,
-    torch::Tensor g_slots_v, int64_t step0, double alpha, double tau, double scale) {
-  (void)step0;
+std::vector<at::Tensor> scan_backward(
+    at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor beta, at::Tensor gamma,
+    at::Tensor state_seq, at::Tensor sk_seq, at::Tensor sv_seq, at::Tensor rec_seq,
+    at::Tensor g_fast, at::Tensor g_recalled, at::Tensor g_state, at::Tensor g_slots_k,
+    at::Tensor g_slots_v, double alpha, double tau, double scale) {
   const int64_t B = q.size(0), T = q.size(1), H = q.size(2), Dh = q.size(3);
   const int64_t M = sk_seq.size(3);
-  auto gq = torch::zeros_like(q);
-  auto gk = torch::zeros_like(k);
-  auto gv = torch::zeros_like(v);
-  auto gb = torch::zeros_like(beta);
-  auto gg = torch::zeros_like(gamma);
-  auto gS0 = torch::zeros({B, H, Dh, Dh}, q.options());
-  auto gK0 = torch::zeros({B, H, M, Dh}, q.options());
-  auto gV0 = torch::zeros({B, H, M, Dh}, q.options());
+  auto gq = at::zeros_like(q);
+  auto gk = at::zeros_like(k);
+  auto gv = at::zeros_like(v);
+  auto gb = at::zeros_like(beta);
+  auto gg = at::zeros_like(gamma);
+  auto gS0 = at::zeros({B, H, Dh, Dh}, q.options());
+  auto gK0 = at::zeros({B, H, M, Dh}, q.options());
+  auto gV0 = at::zeros({B, H, M, Dh}, q.options());
   if (T == 0) {
     gS0.copy_(g_state);
     gK0.copy_(g_slots_k);
@@ -310,6 +316,7 @@ std::vector<torch::Tensor> scan_backward(
       std::vector<float> g_scores(static_cast<size_t>(M)), scores(static_cast<size_t>(M));
       std::vector<float> g_strength(static_cast<size_t>(M)), g_attn(static_cast<size_t>(M));
       std::vector<float> g_err(static_cast<size_t>(Dh)), gS_e(static_cast<size_t>(Dh));
+      std::vector<float> gS_q(static_cast<size_t>(Dh)), gS_k(static_cast<size_t>(Dh));
       for (int64_t bh = begin; bh < end; ++bh) {
         const int64_t b = bh / H;
         const int64_t h = bh % H;
@@ -319,13 +326,11 @@ std::vector<torch::Tensor> scan_backward(
         std::memcpy(gK.data(), g_sk_p + slot_off, sizeof(float) * M * Dh);
         std::memcpy(gV.data(), g_sv_p + slot_off, sizeof(float) * M * Dh);
         for (int64_t t = T - 1; t >= 0; --t) {
-          const int64_t seq_s = ((t * B + b) * H + h) * Dh * Dh;
-          const int64_t seq_slot = ((t * B + b) * H + h) * M * Dh;
-          const int64_t seq_rec = ((t * B + b) * H + h) * M;
-          const float* S0 = Ss + seq_s;
-          const float* K0 = SKs + seq_slot;
-          const float* V0 = SVs + seq_slot;
-          const float* R0 = Rs + seq_rec;
+          const int64_t seq = bh * T + t;
+          const float* S0 = Ss + seq * Dh * Dh;
+          const float* K0 = SKs + seq * M * Dh;
+          const float* V0 = SVs + seq * M * Dh;
+          const float* R0 = Rs + seq * M;
           const int64_t tok = ((b * T + t) * H + h) * Dh;
           const float* qq = q_p + tok;
           const float* kk = k_p + tok;
@@ -335,11 +340,12 @@ std::vector<torch::Tensor> scan_backward(
           const float gam = gamma_p[(b * T + t) * H + h];
           const float bet = beta_p[(b * T + t) * H + h];
 
-          for (int64_t i = 0; i < Dh * Dh; ++i) S1[i] = gam * S0[i];
           float nerr2 = 0.f, nv2 = 0.f;
           for (int64_t i = 0; i < Dh; ++i) {
             float fp = 0.f;
-            const float* row = S1.data() + i * Dh;
+            float* row = S1.data() + i * Dh;
+            const float* prev = S0 + i * Dh;
+            for (int64_t j = 0; j < Dh; ++j) row[j] = gam * prev[j];
             for (int64_t j = 0; j < Dh; ++j) fp += row[j] * kk[j];
             err[i] = fp - vv[i];
             nerr2 += err[i] * err[i];
@@ -481,19 +487,17 @@ std::vector<torch::Tensor> scan_backward(
 
           // S2 grad is gS. err and k and beta feed the rank-1 update.
           float g_beta = 0.f;
+          std::fill(gS_e.begin(), gS_e.end(), 0.f);
           for (int64_t i = 0; i < Dh; ++i) {
             float acc_k = 0.f;
             const float* row = gS.data() + i * Dh;
             for (int64_t j = 0; j < Dh; ++j) {
               acc_k += row[j] * kk[j];
-              g_beta += row[j] * err[i] * kk[j];
+              float write_grad = row[j] * err[i];
+              g_beta += write_grad * kk[j];
+              gS_e[j] += write_grad;
             }
             g_err[i] -= bet * acc_k;
-          }
-          for (int64_t j = 0; j < Dh; ++j) {
-            float acc = 0.f;
-            for (int64_t i = 0; i < Dh; ++i) acc += gS[i * Dh + j] * err[i];
-            gS_e[j] = acc;
           }
           float* gk_t = gk_p + tok;
           for (int64_t j = 0; j < Dh; ++j) gk_t[j] -= bet * gS_e[j];
@@ -502,19 +506,24 @@ std::vector<torch::Tensor> scan_backward(
           for (int64_t i = 0; i < Dh; ++i) gv_t[i] -= g_err[i];
 
           // fast = S1 @ q, pred = S1 @ k
+          std::fill(gS_q.begin(), gS_q.end(), 0.f);
+          std::fill(gS_k.begin(), gS_k.end(), 0.f);
+          float g_gamma = 0.f;
           for (int64_t i = 0; i < Dh; ++i) {
             float* row = gS.data() + i * Dh;
-            for (int64_t j = 0; j < Dh; ++j) row[j] += gfast[i] * qq[j] + g_err[i] * kk[j];
+            const float* prev = S0 + i * Dh;
+            const float* decayed = S1.data() + i * Dh;
+            for (int64_t j = 0; j < Dh; ++j) {
+              gS_q[j] += gfast[i] * decayed[j];
+              gS_k[j] += g_err[i] * decayed[j];
+              row[j] += gfast[i] * qq[j] + g_err[i] * kk[j];
+              g_gamma += row[j] * prev[j];
+              row[j] *= gam;
+            }
           }
           for (int64_t j = 0; j < Dh; ++j) {
-            float aq = 0.f, ak = 0.f;
-            for (int64_t i = 0; i < Dh; ++i) {
-              float sij = S1[i * Dh + j];
-              aq += gfast[i] * sij;
-              ak += g_err[i] * sij;
-            }
-            gq_t[j] += aq;
-            gk_t[j] += ak;
+            gq_t[j] += gS_q[j];
+            gk_t[j] += gS_k[j];
           }
           for (int64_t m = 0; m < M; ++m) {
             float s = (m == victim) ? promote : 0.f;
@@ -527,10 +536,7 @@ std::vector<torch::Tensor> scan_backward(
             }
           }
 
-          float g_gamma = 0.f;
-          for (int64_t i = 0; i < Dh * Dh; ++i) g_gamma += gS[i] * S0[i];
           gg_p[(b * T + t) * H + h] += g_gamma;
-          for (int64_t i = 0; i < Dh * Dh; ++i) gS[i] *= gam;
         }
         std::memcpy(gS0_p + s_off, gS.data(), sizeof(float) * Dh * Dh);
         std::memcpy(gK0_p + slot_off, gK.data(), sizeof(float) * M * Dh);
@@ -607,17 +613,14 @@ def _load():
 class _FusedScan(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, beta, gamma, state, slots_k, slots_v, recency, step0, alpha, tau, scale):
-        ext = _load()
-        tensors = [q, k, v, beta, gamma, state, slots_k, slots_v, recency]
-        tensors = [item.contiguous() for item in tensors]
-        q, k, v, beta, gamma, state, slots_k, slots_v, recency = tensors
-        out = ext.scan_forward(q, k, v, beta, gamma, state, slots_k, slots_v, recency, int(step0), float(alpha), float(tau), float(scale))
+        out = _load().scan_forward(
+            q, k, v, beta, gamma, state, slots_k, slots_v, recency,
+            step0, alpha, tau, scale, True,
+        )
         fast, recalled, state_o, sk_o, sv_o, rec_o, state_seq, sk_seq, sv_seq, rec_seq = out
         ctx.save_for_backward(q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq)
-        ctx.step0 = int(step0)
-        ctx.alpha = float(alpha)
-        ctx.tau = float(tau)
-        ctx.scale = float(scale)
+        ctx.params = (alpha, tau, scale)
+        ctx.set_materialize_grads(False)
         ctx.mark_non_differentiable(rec_o)
         return fast, recalled, state_o, sk_o, sv_o, rec_o
 
@@ -632,17 +635,15 @@ class _FusedScan(torch.autograd.Function):
 
         g_fast = densify(g_fast, q)
         g_recalled = densify(g_recalled, q)
-        state_like = q.new_zeros(q.shape[0], q.shape[2], q.shape[3], q.shape[3])
-        g_state = state_like if g_state is None else g_state.contiguous()
-        slots = sk_seq.shape[3]
-        slot_like = q.new_zeros(q.shape[0], q.shape[2], slots, q.shape[3])
-        g_sk = slot_like if g_sk is None else g_sk.contiguous()
-        g_sv = torch.zeros_like(g_sk) if g_sv is None else g_sv.contiguous()
-        ext = _load()
-        gq, gk, gv, gb, gg, gs, gsk, gsv = ext.scan_backward(
+        state_shape = (q.shape[0], q.shape[2], q.shape[3], q.shape[3])
+        slot_shape = (q.shape[0], q.shape[2], sk_seq.shape[3], q.shape[3])
+        g_state = q.new_zeros(state_shape) if g_state is None else g_state.contiguous()
+        g_sk = q.new_zeros(slot_shape) if g_sk is None else g_sk.contiguous()
+        g_sv = q.new_zeros(slot_shape) if g_sv is None else g_sv.contiguous()
+        gq, gk, gv, gb, gg, gs, gsk, gsv = _load().scan_backward(
             q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq,
             g_fast, g_recalled, g_state, g_sk, g_sv,
-            ctx.step0, ctx.alpha, ctx.tau, ctx.scale,
+            *ctx.params,
         )
         return gq, gk, gv, gb, gg, gs, gsk, gsv, None, None, None, None, None
 
@@ -665,8 +666,13 @@ def fused_scan(
     """Run the scan. Returns None when the fused kernel is unavailable."""
     if q.dtype != torch.float32 or q.device.type != "cpu":
         return None
-    if _load() is None:
+    ext = _load()
+    if ext is None:
         return None
-    return _FusedScan.apply(
-        q, k, v, beta, gamma, state, slots_k, slots_v, recency, step0, alpha, tau, scale
+    inputs = tuple(
+        tensor.contiguous() for tensor in (q, k, v, beta, gamma, state, slots_k, slots_v, recency)
     )
+    params = (step0, alpha, tau, scale)
+    if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in inputs[:8]):
+        return _FusedScan.apply(*inputs, *params)
+    return tuple(ext.scan_forward(*inputs, *params, False))

@@ -35,7 +35,9 @@ Copy. Softmax over the last `W` tokens only, with a learned bias on distance (`0
 
 ## Cache
 
-`forward(token_ids, cache)` runs one chunk per layer. Projections, the convolution, the window softmax, the gates, and the FFN are matrix multiplies over the chunk. The fast matrix and the slot bank are one fused kernel in token order, because each step reads the previous matrix. Per layer the cache is the conv tail, the fast matrix, the window keys and values, the slots, recency, and a length, plus a token counter. Size does not depend on `T`.
+`forward(token_ids, cache)` runs one chunk per layer. Projections, convolution, the gates, and the FFN run over the chunk. Window attention shares overlapping key and value blocks across groups of queries. The fast matrix and the slot bank run in token order because each step reads the previous matrix. The fused CPU scan keeps per-token history only when gradients are enabled and needed.
+
+Per layer the cache is the conv tail, the fast matrix, the window keys and values, the slots, recency, and a length, plus a token counter. Cache storage in inference does not depend on `T`.
 
 One length is shared by the whole batch. Ragged batches are outside this prototype.
 
@@ -67,7 +69,7 @@ Shards are `train-*.pt` and `val-*.pt` with `tokens` (uint8), `loss` (uint8), an
 
 `python -m loom.train --data data/kv --steps 200`
 
-200 steps is a first look, not a pass over the 2,000,000 recalls. Each batch row is one episode, right-padded with id 0. The cache starts empty for that batch. Cross-entropy uses the logit just before an answer token, and only there. The answer is the token whose shard loss is 1: the latest value bound to that key.
+200 steps is a first look, not a pass over the 2,000,000 recalls. Each batch row is one episode, right-padded with id 0. The cache starts empty for that batch. Training and validation compute vocabulary logits only at positions immediately before supervised answer tokens. The answer is the token whose shard loss is 1: the latest value bound to that key.
 
 The model is the default `LoomConfig`. The window is 32, so a delay gap is outside the copy span, and there are 8 slots, so a long episode does not fit in the slow cache.
 

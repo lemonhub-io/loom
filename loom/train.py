@@ -23,19 +23,41 @@ from loom import Loom, LoomConfig
 from loom.data import collate, iter_batches, load_meta, open_shard
 
 
+def _recall_positions(supervise: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, cols = supervise.nonzero(as_tuple=True)
+    if cols.numel() == 0 or int(cols.min()) == 0:
+        raise RuntimeError("recall mask does not sit on an answer token")
+    return rows, cols - 1
+
+
+def _recall_loss(
+    chosen: torch.Tensor, target: torch.Tensor, *, accuracy: bool
+) -> tuple[torch.Tensor, int, int]:
+    loss = F.cross_entropy(chosen, target)
+    hits = int((chosen.detach().argmax(-1) == target).sum().item()) if accuracy else 0
+    return loss, target.numel(), hits
+
+
 def recall_stats(
     logits: torch.Tensor, tokens: torch.Tensor, supervise: torch.Tensor
 ) -> tuple[torch.Tensor, int, int]:
-    rows, cols = supervise.nonzero(as_tuple=True)
-    count = int(cols.numel())
-    if count == 0 or int(cols.min()) == 0:
-        raise RuntimeError("recall mask does not sit on an answer token")
-    chosen = logits[rows, cols - 1]
-    target = tokens[rows, cols]
-    loss = F.cross_entropy(chosen, target)
-    with torch.no_grad():
-        hits = int((chosen.argmax(-1) == target).sum().item())
-    return loss, count, hits
+    rows, positions = _recall_positions(supervise)
+    return _recall_loss(logits[rows, positions], tokens[rows, positions + 1], accuracy=True)
+
+
+def _recall_forward(
+    model: Loom,
+    tokens: torch.Tensor,
+    supervise: torch.Tensor,
+    device: torch.device,
+    *,
+    accuracy: bool,
+) -> tuple[torch.Tensor, int, int]:
+    rows, positions = _recall_positions(supervise)
+    tokens = tokens.to(device)
+    rows, positions = rows.to(device), positions.to(device)
+    chosen, _ = model(tokens, logit_positions=(rows, positions))
+    return _recall_loss(chosen, tokens[rows, positions + 1], accuracy=accuracy)
 
 
 def _adamw(model: Loom, lr: float, weight_decay: float) -> torch.optim.AdamW:
@@ -128,8 +150,9 @@ def run_check(root: Path) -> None:
     model.train()
     opt = _adamw(model, lr=3e-4, weight_decay=0.1)
     started = time.perf_counter()
-    logits, _ = model(tokens)
-    loss, count, _hits = recall_stats(logits, tokens, supervise)
+    loss, count, _hits = _recall_forward(model, tokens, supervise, tokens.device, accuracy=False)
+    with torch.no_grad():
+        logits, _ = model(tokens)
     spec = F.cross_entropy(logits[rows, cols - 1], tokens[rows, cols])
     if count != int(supervise.sum()) or not torch.allclose(loss, spec) or not torch.isfinite(loss):
         raise SystemExit(f"recall loss mismatch loss={loss.item()} count={count}")
@@ -159,10 +182,7 @@ def evaluate(
     model.eval()
     with torch.no_grad():
         for tokens, supervise, _lengths in iter_batches(root, "val", batch_episodes, seed):
-            tokens = tokens.to(device)
-            supervise = supervise.to(device)
-            logits, _ = model(tokens)
-            loss, count, hits = recall_stats(logits, tokens, supervise)
+            loss, count, hits = _recall_forward(model, tokens, supervise, device, accuracy=True)
             total_loss += float(loss.item()) * count
             total_count += count
             total_hits += hits
@@ -229,17 +249,15 @@ def train(args: argparse.Namespace) -> None:
             warmup = args.warmup
             scale = 1.0 if warmup < 1 else min(1.0, step / warmup)
             _set_lr(opt, args.lr * scale)
-            tokens = tokens.to(device)
-            supervise = supervise.to(device)
+            log_step = step == 1 or step % args.log_every == 0 or step == args.steps
             opt.zero_grad(set_to_none=True)
-            logits, _ = model(tokens)
-            loss, count, hits = recall_stats(logits, tokens, supervise)
+            loss, count, hits = _recall_forward(model, tokens, supervise, device, accuracy=log_step)
             if not torch.isfinite(loss):
                 raise SystemExit(f"nonfinite loss at step {step}")
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
             opt.step()
-            if step == 1 or step % args.log_every == 0 or step == args.steps:
+            if log_step:
                 print(
                     f"step={step} loss={loss.item():.4f} acc={hits / count:.3f} "
                     f"pairs={count} lr={args.lr * scale:.2e}"

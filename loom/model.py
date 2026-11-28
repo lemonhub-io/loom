@@ -90,7 +90,7 @@ class LocalStrand(nn.Module):
         seq = torch.cat([cache, x], dim=1)
         y = self.dw(seq.transpose(1, 2)).transpose(1, 2)
         keep = self.kernel - 1
-        new_cache = seq[:, -keep:] if keep else seq[:, :0]
+        new_cache = seq[:, -keep:].clone() if keep else cache
         return self.pw(F.silu(y)), new_cache
 
 
@@ -154,48 +154,55 @@ class MemoryStrand(nn.Module):
         gamma = torch.exp(-F.softplus(raw[:, :, 1]))
         return q, k, v, beta, gamma
 
-    def window_read(
+    def window_chunk(
         self, q: Tensor, k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, length: int
-    ) -> Tensor:
-        """Causal window over the stored prefix plus this chunk.
-
-        Valid tokens sit on the right of each width-W row. Distance 0 is that
-        rightmost column, so one bias vector lines up for every length.
-        """
-        prefix_k = k_cache[:, :length]
-        prefix_v = v_cache[:, :length]
-        keys = torch.cat([prefix_k, k], dim=1)
-        values = torch.cat([prefix_v, v], dim=1)
+    ) -> tuple[Tensor, Tensor, Tensor, int]:
+        """Read up to W queries with one shared K/V block of at most 2W - 1 tokens."""
+        batch, time, heads, dim = q.shape
         width = self.window
-        if width > 1:
-            pad = keys.new_zeros(keys.shape[0], width - 1, keys.shape[2], keys.shape[3])
-            keys = torch.cat([pad, keys], dim=1)
-            values = torch.cat([pad, values], dim=1)
-        time = q.shape[1]
-        key_windows = keys.unfold(1, width, 1)[:, length : length + time]
-        value_windows = values.unfold(1, width, 1)[:, length : length + time]
-        scores = torch.einsum("bthd,bthdw->bthw", q, key_windows) * self.attn_scale
-        distances = torch.arange(width - 1, -1, -1, device=q.device)
-        scores = scores + self.rel_bias[distances].view(1, 1, 1, width)
-        n_valid = (length + torch.arange(time, device=q.device) + 1).clamp(max=width)
-        invalid = torch.arange(width, device=q.device).view(1, 1, 1, width) < (width - n_valid).view(1, time, 1, 1)
-        scores = scores.masked_fill(invalid, -1e9)
+        blocks = (time + width - 1) // width
+        block = (time + blocks - 1) // blocks
+        prefix = min(length, width - 1)
+        keys = torch.cat([k_cache[:, length - prefix : length], k], dim=1)
+        values = torch.cat([v_cache[:, length - prefix : length], v], dim=1)
+        count = prefix + time
+        if count > width:
+            # The returned cache owns its storage even for a single-stream prefill.
+            new_k = keys[:, -width:].clone(memory_format=torch.contiguous_format)
+            new_v = values[:, -width:].clone(memory_format=torch.contiguous_format)
+        elif count < width:
+            pad = (0, 0, 0, 0, 0, width - count)
+            new_k, new_v = F.pad(keys, pad), F.pad(values, pad)
+        else:
+            new_k, new_v = keys, values
+
+        history = prefix if time <= width else width - 1
+        left = history - prefix
+        right = blocks * block - time
+        span = history + block
+        if left or right:
+            pad = (0, 0, 0, 0, left, right)
+            keys, values = F.pad(keys, pad), F.pad(values, pad)
+        if right:
+            q = F.pad(q, (0, 0, 0, 0, 0, right))
+
+        # [B, blocks, H, queries or keys, Dh]
+        queries = q.reshape(batch, blocks, block, heads, dim).transpose(2, 3)
+        key_blocks = keys.unfold(1, span, block).movedim(-1, 3)
+        value_blocks = values.unfold(1, span, block).movedim(-1, 3)
+        scores = (queries @ key_blocks.transpose(-1, -2)) * self.attn_scale
+        columns = torch.arange(span, device=q.device)
+        distances = history + torch.arange(block, device=q.device)[:, None] - columns
+        invalid = (distances < 0) | (distances >= width)
+        bias = self.rel_bias[distances.clamp(0, width - 1)]
+        scores = (scores + bias).masked_fill(invalid, float("-inf"))
+        if left:
+            starts = torch.arange(blocks, device=q.device) * block
+            missing = starts[:, None] + columns < left
+            scores = scores.masked_fill(missing[None, :, None, None, :], float("-inf"))
         weights = torch.softmax(scores, dim=-1)
-        return torch.einsum("bthw,bthdw->bthd", weights, value_windows)
-
-    def store_window(
-        self, k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, length: int
-    ) -> tuple[Tensor, Tensor, int]:
-        keys = torch.cat([k_cache[:, :length], k], dim=1)
-        values = torch.cat([v_cache[:, :length], v], dim=1)
-        count = keys.shape[1]
-        width = self.window
-        if count >= width:
-            return keys[:, -width:], values[:, -width:], width
-        pad = width - count
-        zeros_k = keys.new_zeros(keys.shape[0], pad, keys.shape[2], keys.shape[3])
-        zeros_v = values.new_zeros(values.shape[0], pad, values.shape[2], values.shape[3])
-        return torch.cat([keys, zeros_k], dim=1), torch.cat([values, zeros_v], dim=1), count
+        copied = (weights @ value_blocks).transpose(2, 3).reshape(batch, time + right, heads, dim)
+        return copied[:, :time], new_k, new_v, min(count, width)
 
     def scan(
         self,
@@ -299,11 +306,12 @@ class LoomBlock(nn.Module):
         normed = self.norm_mix(x)
         local_y, conv = self.local.chunk(normed, cache.conv)
         q, k, v, beta, gamma = self.memory.project(normed)
-        copied = self.memory.window_read(q, k, v, cache.k, cache.v, cache.length)
+        copied, k_cache, v_cache, length = self.memory.window_chunk(
+            q, k, v, cache.k, cache.v, cache.length
+        )
         fast, recalled, state, slots_k, slots_v, recency = self.memory.scan(
             q, k, v, beta, gamma, cache.state, cache.slots_k, cache.slots_v, cache.recency, step0
         )
-        k_cache, v_cache, length = self.memory.store_window(k, v, cache.k, cache.v, cache.length)
         state_y = self.memory.state_out(fast.reshape(x.shape[0], x.shape[1], -1))
         copy_y = self.memory.copy_out((copied + recalled).reshape(x.shape[0], x.shape[1], -1))
         gates = torch.sigmoid(self.gate(normed))
@@ -331,7 +339,14 @@ class Loom(nn.Module):
         layers = [layer.init_cache(batch, device, dtype) for layer in self.layers]
         return LoomCache(layers, 0)
 
-    def forward(self, token_ids: Tensor, cache: LoomCache | None = None) -> tuple[Tensor, LoomCache]:
+    def forward(
+        self,
+        token_ids: Tensor,
+        cache: LoomCache | None = None,
+        *,
+        logit_positions: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, LoomCache]:
+        """Return full logits, or [N, vocab] for requested (batch, time) indices."""
         if token_ids.ndim != 2:
             raise ValueError("token_ids must have shape [batch, time]")
         batch, time = token_ids.shape
@@ -344,5 +359,7 @@ class Loom(nn.Module):
         for layer, layer_cache in zip(self.layers, cache.layers):
             hidden, layer_cache = layer.chunk(hidden, layer_cache, cache.step)
             layers.append(layer_cache)
+        if logit_positions is not None:
+            hidden = hidden[logit_positions]
         logits = self.head(self.norm(hidden))
         return logits, LoomCache(layers, cache.step + time)
