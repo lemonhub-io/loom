@@ -211,6 +211,29 @@ class MemoryStrand(nn.Module):
         step0: int,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Token order. Read the decayed matrix before writing the new binding."""
+        from loom.scan import fused_scan
+
+        fused = fused_scan(
+            q, k, v, beta, gamma, state, slots_k, slots_v, recency,
+            step0, self.promote_alpha, self.promote_tau, float(self.attn_scale),
+        )
+        if fused is not None:
+            return fused
+        return self._scan_eager(q, k, v, beta, gamma, state, slots_k, slots_v, recency, step0)
+
+    def _scan_eager(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        beta: Tensor,
+        gamma: Tensor,
+        state: Tensor,
+        slots_k: Tensor,
+        slots_v: Tensor,
+        recency: Tensor,
+        step0: int,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         fast_steps: list[Tensor] = []
         slot_steps: list[Tensor] = []
         for i in range(q.shape[1]):

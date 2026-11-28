@@ -35,7 +35,7 @@ Copy. Softmax over the last `W` tokens only, with a learned bias on distance (`0
 
 ## Cache
 
-`forward(token_ids, cache)` runs one chunk per layer. Projections, the convolution, the window softmax, the gates, and the FFN are matrix multiplies over the chunk. The fast matrix and the slot bank are still applied in token order, because each step reads the previous matrix. Per layer the cache is the conv tail, the fast matrix, the window keys and values, the slots, recency, and a length, plus a token counter. Size does not depend on `T`.
+`forward(token_ids, cache)` runs one chunk per layer. Projections, the convolution, the window softmax, the gates, and the FFN are matrix multiplies over the chunk. The fast matrix and the slot bank are one fused kernel in token order, because each step reads the previous matrix. Per layer the cache is the conv tail, the fast matrix, the window keys and values, the slots, recency, and a length, plus a token counter. Size does not depend on `T`.
 
 One length is shared by the whole batch. Ragged batches are outside this prototype.
 
