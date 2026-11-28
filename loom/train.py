@@ -1,0 +1,292 @@
+"""Train Loom on synthetic recalls.
+
+Loss is the next-token cross-entropy of the answer value only. The shard
+marks that value with loss 1. The logit that predicts it is the previous
+position. The cache is empty at the start of every batch, so episodes do
+not share bindings.
+
+`python -m loom.train --check` confirms that alignment on two real episodes
+and takes one optimizer step. It does not write a checkpoint.
+"""
+
+from __future__ import annotations
+
+import argparse
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from loom import Loom, LoomConfig
+from loom.data import collate, iter_batches, load_meta, open_shard
+
+
+def recall_stats(
+    logits: torch.Tensor, tokens: torch.Tensor, supervise: torch.Tensor
+) -> tuple[torch.Tensor, int, int]:
+    rows, cols = supervise.nonzero(as_tuple=True)
+    count = int(cols.numel())
+    if count == 0 or int(cols.min()) == 0:
+        raise RuntimeError("recall mask does not sit on an answer token")
+    chosen = logits[rows, cols - 1]
+    target = tokens[rows, cols]
+    loss = F.cross_entropy(chosen, target)
+    with torch.no_grad():
+        hits = int((chosen.argmax(-1) == target).sum().item())
+    return loss, count, hits
+
+
+def _adamw(model: Loom, lr: float, weight_decay: float) -> torch.optim.AdamW:
+    decay, quiet = [], []
+    for param in model.parameters():
+        if not param.requires_grad:
+            continue
+        (decay if param.ndim >= 2 else quiet).append(param)
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": weight_decay},
+            {"params": quiet, "weight_decay": 0.0},
+        ],
+        lr=lr,
+        betas=(0.9, 0.95),
+    )
+
+
+def _set_lr(opt: torch.optim.Optimizer, lr: float) -> None:
+    for group in opt.param_groups:
+        group["lr"] = lr
+
+
+def _alignment_probe() -> None:
+    tokens = torch.tensor([[1, 3, 10, 130, 0]])
+    supervise = torch.tensor([[False, False, False, True, False]])
+    logits = torch.zeros(1, 5, 256)
+    logits[0, 2, 130] = 30.0
+    logits[0, 3, 4] = 30.0
+    loss, count, hits = recall_stats(logits, tokens, supervise)
+    if count != 1 or hits != 1 or loss.item() > 1e-3:
+        raise SystemExit(f"answer alignment loss={loss.item()} count={count} hits={hits}")
+    shifted = torch.tensor([[False, False, True, False, False]])
+    bad, _, _ = recall_stats(logits, tokens, shifted)
+    if bad.item() < 1.0:
+        raise SystemExit("alignment probe cannot see a shifted label")
+
+
+def _probe_indices(offsets: torch.Tensor) -> list[int]:
+    n = int(offsets.numel()) - 1
+    lengths = [int(offsets[i + 1] - offsets[i]) for i in range(n)]
+    order = sorted(range(n), key=lambda i: lengths[i])
+    mid = order[len(order) // 2]
+    other = next((i for i in order if lengths[i] != lengths[mid]), None)
+    if other is None:
+        raise SystemExit("shard episodes are all one length")
+    return [mid, other]
+
+
+def run_check(root: Path) -> None:
+    _alignment_probe()
+    meta = load_meta(root)
+    if meta["vocab_size"] != LoomConfig.vocab_size:
+        raise SystemExit("vocab mismatch")
+    recall = meta["symbols"]["recall"]
+    bos = meta["symbols"]["bos"]
+    key_lo, key_hi = meta["key"]
+    val_lo, val_hi = meta["value"]
+    shard_name = meta["train"]["shards"][0]
+    tokens_row, loss_row, offsets = open_shard(root / shard_name)
+    indices = _probe_indices(offsets)
+    tokens, supervise, lengths = collate(tokens_row, loss_row, offsets, indices)
+    if int(tokens.shape[1]) != max(lengths):
+        raise SystemExit("batch width is not the longer episode")
+    for row, index in enumerate(indices):
+        start, end = int(offsets[index]), int(offsets[index + 1])
+        if not torch.equal(tokens[row, : end - start], tokens_row[start:end].long()):
+            raise SystemExit("batch dropped episode tokens")
+    short = lengths.index(min(lengths))
+    pad = tokens.shape[1] - lengths[short]
+    if pad < 1 or tokens[short, lengths[short] :].any() or supervise[short, lengths[short] :].any():
+        raise SystemExit("short episode was not right-padded with zeros")
+    if not torch.equal(tokens[:, 0], torch.full((tokens.size(0),), bos)):
+        raise SystemExit("row does not start at BOS")
+    rows, cols = supervise.nonzero(as_tuple=True)
+    if int(supervise.sum()) != int(cols.numel()):
+        raise SystemExit("dropped a supervised token")
+    for row, col in zip(rows.tolist(), cols.tolist()):
+        if col < 2:
+            raise SystemExit("supervised token is not a recall value")
+        key = int(tokens[row, col - 1])
+        value = int(tokens[row, col])
+        if tokens[row, col - 2].item() != recall or not (
+            key_lo <= key < key_hi and val_lo <= value < val_hi
+        ):
+            raise SystemExit("supervised token is not a recall value")
+
+    torch.manual_seed(0)
+    model = Loom(LoomConfig())
+    model.train()
+    opt = _adamw(model, lr=3e-4, weight_decay=0.1)
+    started = time.perf_counter()
+    logits, _ = model(tokens)
+    loss, count, _hits = recall_stats(logits, tokens, supervise)
+    spec = F.cross_entropy(logits[rows, cols - 1], tokens[rows, cols])
+    if count != int(supervise.sum()) or not torch.allclose(loss, spec) or not torch.isfinite(loss):
+        raise SystemExit(f"recall loss mismatch loss={loss.item()} count={count}")
+    loss.backward()
+    for name, param in model.named_parameters():
+        if param.grad is None or not torch.isfinite(param.grad).all():
+            raise SystemExit(f"nonfinite gradient {name}")
+    if model.embed.weight.grad.abs().sum().item() == 0:
+        raise SystemExit("no gradient on the embedding")
+    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    opt.step()
+    sec = time.perf_counter() - started
+    print(
+        f"ok check loss={loss.item():.4f} pairs={count} width={tokens.shape[1]} "
+        f"sec={sec:.1f}"
+    )
+
+
+def evaluate(
+    model: Loom, root: Path, episodes: int, batch_episodes: int, seed: int, device: torch.device
+) -> tuple[float, float, int]:
+    total_loss = 0.0
+    total_count = 0
+    total_hits = 0
+    seen = 0
+    was_training = model.training
+    model.eval()
+    with torch.no_grad():
+        for tokens, supervise, _lengths in iter_batches(root, "val", batch_episodes, seed):
+            tokens = tokens.to(device)
+            supervise = supervise.to(device)
+            logits, _ = model(tokens)
+            loss, count, hits = recall_stats(logits, tokens, supervise)
+            total_loss += float(loss.item()) * count
+            total_count += count
+            total_hits += hits
+            seen += tokens.size(0)
+            if seen >= episodes:
+                break
+    model.train(was_training)
+    if total_count == 0:
+        raise SystemExit("validation split has no recall")
+    return total_loss / total_count, total_hits / total_count, total_count
+
+
+def save_checkpoint(
+    path: Path, model: Loom, opt: torch.optim.Optimizer, step: int, config: LoomConfig
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "step": step,
+            "config": asdict(config),
+            "model": model.state_dict(),
+            "optim": opt.state_dict(),
+        },
+        path,
+    )
+
+
+def train(args: argparse.Namespace) -> None:
+    root = args.data
+    meta = load_meta(root)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if args.resume is not None:
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        config = LoomConfig(**ckpt["config"])
+    else:
+        ckpt = None
+        config = LoomConfig()
+    if meta["vocab_size"] != config.vocab_size:
+        raise SystemExit("vocab mismatch")
+    torch.manual_seed(args.seed)
+    model = Loom(config).to(device)
+    opt = _adamw(model, args.lr, args.weight_decay)
+    step = 0
+    if ckpt is not None:
+        model.load_state_dict(ckpt["model"])
+        opt.load_state_dict(ckpt["optim"])
+        step = int(ckpt["step"])
+    if args.steps < 1:
+        raise SystemExit("pass --steps")
+    params = sum(p.numel() for p in model.parameters())
+    print(
+        f"params={params} device={device} step={step} steps={args.steps} "
+        f"batch={args.batch} data={root}"
+    )
+    if step >= args.steps:
+        raise SystemExit(f"checkpoint step {step} is already at {args.steps}")
+    model.train()
+    epoch = 0
+    while step < args.steps:
+        progress = False
+        for tokens, supervise, _lengths in iter_batches(root, "train", args.batch, args.seed + epoch):
+            progress = True
+            step += 1
+            warmup = args.warmup
+            scale = 1.0 if warmup < 1 else min(1.0, step / warmup)
+            _set_lr(opt, args.lr * scale)
+            tokens = tokens.to(device)
+            supervise = supervise.to(device)
+            opt.zero_grad(set_to_none=True)
+            logits, _ = model(tokens)
+            loss, count, hits = recall_stats(logits, tokens, supervise)
+            if not torch.isfinite(loss):
+                raise SystemExit(f"nonfinite loss at step {step}")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+            opt.step()
+            if step == 1 or step % args.log_every == 0 or step == args.steps:
+                print(
+                    f"step={step} loss={loss.item():.4f} acc={hits / count:.3f} "
+                    f"pairs={count} lr={args.lr * scale:.2e}"
+                )
+            if args.val_every and step % args.val_every == 0:
+                val_loss, val_acc, val_count = evaluate(
+                    model, root, args.val_episodes, args.batch, args.seed + 10_000, device
+                )
+                print(
+                    f"val step={step} loss={val_loss:.4f} acc={val_acc:.3f} pairs={val_count}"
+                )
+            if step % args.save_every == 0 or step == args.steps:
+                save_checkpoint(args.ckpt, model, opt, step, config)
+            if step >= args.steps:
+                break
+        if not progress:
+            raise SystemExit("training split has no episodes")
+        epoch += 1
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", type=Path, default=Path("data/kv"))
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--batch", type=int, default=4)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=0.1)
+    parser.add_argument("--warmup", type=int, default=50)
+    parser.add_argument("--clip", type=float, default=1.0)
+    parser.add_argument("--seed", type=int, default=20261128)
+    parser.add_argument("--log-every", type=int, default=10)
+    parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument("--val-every", type=int, default=0)
+    parser.add_argument("--val-episodes", type=int, default=32)
+    parser.add_argument("--ckpt", type=Path, default=Path("runs/kv/last.pt"))
+    parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if args.batch < 1:
+        raise SystemExit("batch must be at least 1")
+    if args.check:
+        run_check(args.data)
+        return
+    if args.steps is None:
+        raise SystemExit("pass --steps, or --check")
+    train(args)
+
+
+if __name__ == "__main__":
+    main()

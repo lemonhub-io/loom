@@ -53,7 +53,27 @@ Residual stream and SwiGLU from the Transformer. Local strand is a plain causal 
 
 ## Not in this prototype
 
-No training loop. The matrix recurrence is still sequential; a parallel scan has to match that order.
+The matrix recurrence is still sequential. A parallel scan has to match that order.
+
+## Data
+
+`python -m loom.synth` writes 2,000,000 training recalls and 10,000 validation recalls to `data/kv/`. That directory is not committed.
+
+A bind is `bind key value`. A recall is `recall key value`. Keys are ids 5–124, values 125–244, filler 245–254. Loss is 1 only on the answer value. The label is the latest bind of that key. Episodes mix interleaved recall, overwrite, a gap longer than the default window, and consecutive-key interference.
+
+Shards are `train-*.pt` and `val-*.pt` with `tokens` (uint8), `loss` (uint8), and `offsets` (int64). `meta.json` has the counts.
+
+## Train
+
+`python -m loom.train --data data/kv --steps 200`
+
+200 steps is a first look, not a pass over the 2,000,000 recalls. Each batch row is one episode, right-padded with id 0. The cache starts empty for that batch. Cross-entropy uses the logit just before an answer token, and only there. The answer is the token whose shard loss is 1: the latest value bound to that key.
+
+The model is the default `LoomConfig`. The window is 32, so a delay gap is outside the copy span, and there are 8 slots, so a long episode does not fit in the slow cache.
+
+`--val-every 50` scores 32 validation episodes and prints recall accuracy. `--resume runs/kv/last.pt` restores the weights and the step count. The data order starts again. Checkpoints are not committed.
+
+`python -m loom.train --check` confirms the answer alignment on two real episodes and takes one optimizer step.
 
 ## Check
 

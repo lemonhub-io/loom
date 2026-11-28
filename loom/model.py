@@ -238,7 +238,9 @@ class MemoryStrand(nn.Module):
             keep = 1.0 - strength.unsqueeze(-1)
             slots_k = keep * slots_k + strength.unsqueeze(-1) * key.unsqueeze(-2)
             slots_v = keep * slots_v + strength.unsqueeze(-1) * value.unsqueeze(-2)
-            slots_k = F.normalize(slots_k, dim=-1)
+            # An empty slot is exactly 0. Normalizing that vector backprops ~1/eps.
+            alive = slots_k.detach().square().sum(dim=-1, keepdim=True) > 0
+            slots_k = torch.where(alive, F.normalize(slots_k, dim=-1), slots_k)
             touch = strength.detach()
             recency = (1.0 - touch) * recency + touch * float(step0 + i + 1)
         return torch.stack(fast_steps, dim=1), torch.stack(slot_steps, dim=1), state, slots_k, slots_v, recency
