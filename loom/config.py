@@ -1,5 +1,24 @@
 from dataclasses import dataclass
 
+import torch
+
+
+def resolve_device(name: str) -> torch.device:
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "cpu"
+    try:
+        device = torch.device(name)
+    except (ValueError, RuntimeError) as exc:
+        raise SystemExit(f"invalid device {name!r}; use auto, cpu, cuda, or cuda:N") from exc
+    if device.type not in ("cpu", "cuda"):
+        raise SystemExit(f"unsupported device {device}; use cpu or cuda")
+    if device.type == "cuda":
+        if not torch.cuda.is_available():
+            raise SystemExit("CUDA is unavailable in this PyTorch environment")
+        if device.index is not None and device.index >= torch.cuda.device_count():
+            raise SystemExit(f"CUDA device {device.index} is unavailable")
+    return device
+
 
 @dataclass
 class LoomConfig:

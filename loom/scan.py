@@ -8,12 +8,16 @@ backprops about 1/eps.
 
 from __future__ import annotations
 
+from functools import lru_cache
+from pathlib import Path
+
 import torch
 from torch import Tensor
 
 _EXT = None
 _FAILED = False
 _ERR: Exception | None = None
+_CUDA_ERR: Exception | None = None
 
 _CPP = r"""
 #include <ATen/ATen.h>
@@ -610,15 +614,34 @@ def _load():
     return _EXT
 
 
+@lru_cache(maxsize=1)
+def _load_cuda():
+    global _CUDA_ERR
+    try:
+        from torch.utils.cpp_extension import load
+
+        sources = Path(__file__).with_name("csrc")
+        return load(
+            name="loom_scan_cuda",
+            sources=[str(sources / "scan_cuda.cpp"), str(sources / "scan_cuda.cu")],
+            extra_cuda_cflags=["--fmad=false"],
+            with_cuda=True,
+        )
+    except Exception as exc:
+        _CUDA_ERR = exc
+        return None
+
+
 class _FusedScan(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, q, k, v, beta, gamma, state, slots_k, slots_v, recency, step0, alpha, tau, scale):
-        out = _load().scan_forward(
+    def forward(ctx, ext, q, k, v, beta, gamma, state, slots_k, slots_v, recency, step0, alpha, tau, scale):
+        out = ext.scan_forward(
             q, k, v, beta, gamma, state, slots_k, slots_v, recency,
             step0, alpha, tau, scale, True,
         )
         fast, recalled, state_o, sk_o, sv_o, rec_o, state_seq, sk_seq, sv_seq, rec_seq = out
         ctx.save_for_backward(q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq)
+        ctx.ext = ext
         ctx.params = (alpha, tau, scale)
         ctx.set_materialize_grads(False)
         ctx.mark_non_differentiable(rec_o)
@@ -640,12 +663,12 @@ class _FusedScan(torch.autograd.Function):
         g_state = q.new_zeros(state_shape) if g_state is None else g_state.contiguous()
         g_sk = q.new_zeros(slot_shape) if g_sk is None else g_sk.contiguous()
         g_sv = q.new_zeros(slot_shape) if g_sv is None else g_sv.contiguous()
-        gq, gk, gv, gb, gg, gs, gsk, gsv = _load().scan_backward(
+        gq, gk, gv, gb, gg, gs, gsk, gsv = ctx.ext.scan_backward(
             q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq,
             g_fast, g_recalled, g_state, g_sk, g_sv,
             *ctx.params,
         )
-        return gq, gk, gv, gb, gg, gs, gsk, gsv, None, None, None, None, None
+        return None, gq, gk, gv, gb, gg, gs, gsk, gsv, None, None, None, None, None
 
 
 def fused_scan(
@@ -664,9 +687,14 @@ def fused_scan(
     scale: float,
 ):
     """Run the scan. Returns None when the fused kernel is unavailable."""
-    if q.dtype != torch.float32 or q.device.type != "cpu":
+    if q.dtype != torch.float32:
         return None
-    ext = _load()
+    if q.device.type == "cuda":
+        ext = _load_cuda()
+    elif q.device.type == "cpu":
+        ext = _load()
+    else:
+        return None
     if ext is None:
         return None
     inputs = tuple(
@@ -674,5 +702,5 @@ def fused_scan(
     )
     params = (step0, alpha, tau, scale)
     if torch.is_grad_enabled() and any(tensor.requires_grad for tensor in inputs[:8]):
-        return _FusedScan.apply(*inputs, *params)
+        return _FusedScan.apply(ext, *inputs, *params)
     return tuple(ext.scan_forward(*inputs, *params, False))

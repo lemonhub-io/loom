@@ -35,7 +35,7 @@ Copy. Softmax over the last `W` tokens only, with a learned bias on distance (`0
 
 ## Cache
 
-`forward(token_ids, cache)` runs one chunk per layer. Projections, convolution, the gates, and the FFN run over the chunk. Window attention shares overlapping key and value blocks across groups of queries. The fast matrix and the slot bank run in token order because each step reads the previous matrix. The fused CPU scan keeps per-token history only when gradients are enabled and needed.
+`forward(token_ids, cache)` runs one chunk per layer. Projections, convolution, the gates, and the FFN run over the chunk. Window attention shares overlapping key and value blocks across groups of queries. The fast matrix and the slot bank run in token order because each step reads the previous matrix. The fused CPU and CUDA scans keep per-token history only when gradients are enabled and needed.
 
 Per layer the cache is the conv tail, the fast matrix, the window keys and values, the slots, recency, and a length, plus a token counter. Cache storage in inference does not depend on `T`.
 
@@ -76,6 +76,19 @@ The model is the default `LoomConfig`. The window is 32, so a delay gap is outsi
 `--val-every 50` scores 32 validation episodes and prints recall accuracy. `--resume runs/kv/last.pt` restores the weights and the step count. The data order starts again. Checkpoints are not committed.
 
 `python -m loom.train --check` confirms the answer alignment on two real episodes and takes one optimizer step.
+
+## CUDA
+
+Install an NVIDIA driver and a CUDA-enabled PyTorch build. [PyTorch installation selector](https://pytorch.org/get-started/locally/)
+
+The fused scan also needs a CUDA toolkit with `nvcc`, a compatible host C++ compiler, and Ninja. After installing PyTorch, install Loom with `python -m pip install -e ".[cuda]"`. The extension builds on first use. If compilation is unavailable, Loom uses the PyTorch scan on the same CUDA device.
+
+```sh
+python -m loom.train --device cuda:0 --precision bf16 --data data/kv --steps 200
+python -m loom.smoke --device cuda:0 --require-native
+```
+
+Training defaults to `--device auto --precision fp32`. Choose `fp16` for CUDA mixed precision with gradient scaling, or `bf16` on supported GPUs. The recurrent state and slot cache use FP32 in both mixed-precision modes. The CUDA smoke check compares fused logits and parameter gradients with the PyTorch CUDA scan and checks cache continuation.
 
 ## Check
 

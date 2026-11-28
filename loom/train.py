@@ -20,6 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from loom import Loom, LoomConfig
+from loom.config import resolve_device
 from loom.data import collate, iter_batches, load_meta, open_shard
 
 
@@ -52,12 +53,51 @@ def _recall_forward(
     device: torch.device,
     *,
     accuracy: bool,
+    amp_dtype: torch.dtype | None = None,
 ) -> tuple[torch.Tensor, int, int]:
     rows, positions = _recall_positions(supervise)
     tokens = tokens.to(device)
     rows, positions = rows.to(device), positions.to(device)
-    chosen, _ = model(tokens, logit_positions=(rows, positions))
-    return _recall_loss(chosen, tokens[rows, positions + 1], accuracy=accuracy)
+    with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
+        chosen, _ = model(tokens, logit_positions=(rows, positions))
+        return _recall_loss(chosen, tokens[rows, positions + 1], accuracy=accuracy)
+
+
+def _precision_dtype(precision: str, device: torch.device) -> torch.dtype | None:
+    if precision == "fp32":
+        return None
+    if device.type != "cuda":
+        raise SystemExit(f"{precision} mixed precision requires CUDA")
+    if precision == "fp16":
+        return torch.float16
+    with torch.cuda.device(device):
+        if not torch.cuda.is_bf16_supported():
+            raise SystemExit(f"{device} does not support bfloat16")
+    return torch.bfloat16
+
+
+def _grad_scaler(amp_dtype: torch.dtype | None):
+    if amp_dtype != torch.float16:
+        return None
+    if hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda")
+    return torch.cuda.amp.GradScaler()
+
+
+def _backward(loss, optimizer, scaler) -> None:
+    if scaler is None:
+        loss.backward()
+    else:
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+
+
+def _step(optimizer, scaler) -> None:
+    if scaler is None:
+        optimizer.step()
+    else:
+        scaler.step(optimizer)
+        scaler.update()
 
 
 def _adamw(model: Loom, lr: float, weight_decay: float) -> torch.optim.AdamW:
@@ -107,7 +147,10 @@ def _probe_indices(offsets: torch.Tensor) -> list[int]:
     return [mid, other]
 
 
-def run_check(root: Path) -> None:
+def run_check(
+    root: Path, device: torch.device | None = None, amp_dtype: torch.dtype | None = None
+) -> None:
+    device = device or torch.device("cpu")
     _alignment_probe()
     meta = load_meta(root)
     if meta["vocab_size"] != LoomConfig.vocab_size:
@@ -146,24 +189,32 @@ def run_check(root: Path) -> None:
             raise SystemExit("supervised token is not a recall value")
 
     torch.manual_seed(0)
-    model = Loom(LoomConfig())
+    model = Loom(LoomConfig()).to(device)
     model.train()
     opt = _adamw(model, lr=3e-4, weight_decay=0.1)
+    scaler = _grad_scaler(amp_dtype)
     started = time.perf_counter()
-    loss, count, _hits = _recall_forward(model, tokens, supervise, tokens.device, accuracy=False)
-    with torch.no_grad():
-        logits, _ = model(tokens)
-    spec = F.cross_entropy(logits[rows, cols - 1], tokens[rows, cols])
-    if count != int(supervise.sum()) or not torch.allclose(loss, spec) or not torch.isfinite(loss):
+    loss, count, _hits = _recall_forward(
+        model, tokens, supervise, device, accuracy=False, amp_dtype=amp_dtype
+    )
+    device_tokens = tokens.to(device)
+    rows, cols = rows.to(device), cols.to(device)
+    with torch.no_grad(), torch.autocast(
+        device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None
+    ):
+        logits, _ = model(device_tokens)
+        spec = F.cross_entropy(logits[rows, cols - 1], device_tokens[rows, cols])
+    tolerance = 1e-5 if amp_dtype is None else torch.finfo(amp_dtype).eps
+    if count != int(supervise.sum()) or not torch.allclose(loss, spec, atol=tolerance) or not torch.isfinite(loss):
         raise SystemExit(f"recall loss mismatch loss={loss.item()} count={count}")
-    loss.backward()
+    _backward(loss, opt, scaler)
     for name, param in model.named_parameters():
         if param.grad is None or not torch.isfinite(param.grad).all():
             raise SystemExit(f"nonfinite gradient {name}")
     if model.embed.weight.grad.abs().sum().item() == 0:
         raise SystemExit("no gradient on the embedding")
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-    opt.step()
+    _step(opt, scaler)
     sec = time.perf_counter() - started
     print(
         f"ok check loss={loss.item():.4f} pairs={count} width={tokens.shape[1]} "
@@ -172,7 +223,8 @@ def run_check(root: Path) -> None:
 
 
 def evaluate(
-    model: Loom, root: Path, episodes: int, batch_episodes: int, seed: int, device: torch.device
+    model: Loom, root: Path, episodes: int, batch_episodes: int, seed: int, device: torch.device,
+    amp_dtype: torch.dtype | None = None,
 ) -> tuple[float, float, int]:
     total_loss = 0.0
     total_count = 0
@@ -182,7 +234,9 @@ def evaluate(
     model.eval()
     with torch.no_grad():
         for tokens, supervise, _lengths in iter_batches(root, "val", batch_episodes, seed):
-            loss, count, hits = _recall_forward(model, tokens, supervise, device, accuracy=True)
+            loss, count, hits = _recall_forward(
+                model, tokens, supervise, device, accuracy=True, amp_dtype=amp_dtype
+            )
             total_loss += float(loss.item()) * count
             total_count += count
             total_hits += hits
@@ -196,26 +250,27 @@ def evaluate(
 
 
 def save_checkpoint(
-    path: Path, model: Loom, opt: torch.optim.Optimizer, step: int, config: LoomConfig
+    path: Path, model: Loom, opt: torch.optim.Optimizer, step: int, config: LoomConfig, scaler=None
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(
-        {
-            "step": step,
-            "config": asdict(config),
-            "model": model.state_dict(),
-            "optim": opt.state_dict(),
-        },
-        path,
-    )
+    checkpoint = {
+        "step": step,
+        "config": asdict(config),
+        "model": model.state_dict(),
+        "optim": opt.state_dict(),
+    }
+    if scaler is not None:
+        checkpoint["scaler"] = scaler.state_dict()
+    torch.save(checkpoint, path)
 
 
 def train(args: argparse.Namespace) -> None:
     root = args.data
     meta = load_meta(root)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = resolve_device(args.device)
+    amp_dtype = _precision_dtype(args.precision, device)
     if args.resume is not None:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
         config = LoomConfig(**ckpt["config"])
     else:
         ckpt = None
@@ -225,16 +280,19 @@ def train(args: argparse.Namespace) -> None:
     torch.manual_seed(args.seed)
     model = Loom(config).to(device)
     opt = _adamw(model, args.lr, args.weight_decay)
+    scaler = _grad_scaler(amp_dtype)
     step = 0
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
         opt.load_state_dict(ckpt["optim"])
+        if scaler is not None and "scaler" in ckpt:
+            scaler.load_state_dict(ckpt["scaler"])
         step = int(ckpt["step"])
     if args.steps < 1:
         raise SystemExit("pass --steps")
     params = sum(p.numel() for p in model.parameters())
     print(
-        f"params={params} device={device} step={step} steps={args.steps} "
+        f"params={params} device={device} precision={args.precision} step={step} steps={args.steps} "
         f"batch={args.batch} data={root}"
     )
     if step >= args.steps:
@@ -251,12 +309,14 @@ def train(args: argparse.Namespace) -> None:
             _set_lr(opt, args.lr * scale)
             log_step = step == 1 or step % args.log_every == 0 or step == args.steps
             opt.zero_grad(set_to_none=True)
-            loss, count, hits = _recall_forward(model, tokens, supervise, device, accuracy=log_step)
+            loss, count, hits = _recall_forward(
+                model, tokens, supervise, device, accuracy=log_step, amp_dtype=amp_dtype
+            )
             if not torch.isfinite(loss):
                 raise SystemExit(f"nonfinite loss at step {step}")
-            loss.backward()
+            _backward(loss, opt, scaler)
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-            opt.step()
+            _step(opt, scaler)
             if log_step:
                 print(
                     f"step={step} loss={loss.item():.4f} acc={hits / count:.3f} "
@@ -264,13 +324,13 @@ def train(args: argparse.Namespace) -> None:
                 )
             if args.val_every and step % args.val_every == 0:
                 val_loss, val_acc, val_count = evaluate(
-                    model, root, args.val_episodes, args.batch, args.seed + 10_000, device
+                    model, root, args.val_episodes, args.batch, args.seed + 10_000, device, amp_dtype
                 )
                 print(
                     f"val step={step} loss={val_loss:.4f} acc={val_acc:.3f} pairs={val_count}"
                 )
             if step % args.save_every == 0 or step == args.steps:
-                save_checkpoint(args.ckpt, model, opt, step, config)
+                save_checkpoint(args.ckpt, model, opt, step, config, scaler)
             if step >= args.steps:
                 break
         if not progress:
@@ -295,11 +355,14 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, default=Path("runs/kv/last.pt"))
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
+    parser.add_argument("--precision", choices=("fp32", "fp16", "bf16"), default="fp32")
     args = parser.parse_args()
     if args.batch < 1:
         raise SystemExit("batch must be at least 1")
     if args.check:
-        run_check(args.data)
+        device = resolve_device(args.device)
+        run_check(args.data, device, _precision_dtype(args.precision, device))
         return
     if args.steps is None:
         raise SystemExit("pass --steps, or --check")

@@ -29,6 +29,9 @@ from torch import Tensor, nn
 from loom.config import LoomConfig
 
 
+_LOW_PRECISION = (torch.float16, torch.bfloat16)
+
+
 class RMSNorm(nn.Module):
     def __init__(self, d_model: int, eps: float = 1e-6):
         super().__init__()
@@ -36,6 +39,10 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(d_model))
 
     def forward(self, x: Tensor) -> Tensor:
+        if x.is_cuda and x.dtype in _LOW_PRECISION:
+            fp32 = x.float()
+            scale = fp32.square().mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+            return (fp32 * scale).to(x.dtype) * self.weight
         scale = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         return x * scale * self.weight
 
@@ -135,21 +142,27 @@ class MemoryStrand(nn.Module):
         self, batch: int, device: torch.device, dtype: torch.dtype
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         dh = self.d_head
-        state = torch.zeros(batch, self.n_heads, dh, dh, device=device, dtype=dtype)
+        scan_dtype = torch.float32 if device.type == "cuda" and dtype in _LOW_PRECISION else dtype
+        state = torch.zeros(batch, self.n_heads, dh, dh, device=device, dtype=scan_dtype)
         k = torch.zeros(batch, self.window, self.n_heads, dh, device=device, dtype=dtype)
         v = torch.zeros(batch, self.window, self.n_heads, dh, device=device, dtype=dtype)
-        slots_k = torch.zeros(batch, self.n_heads, self.n_slots, dh, device=device, dtype=dtype)
-        slots_v = torch.zeros(batch, self.n_heads, self.n_slots, dh, device=device, dtype=dtype)
-        recency = torch.zeros(batch, self.n_heads, self.n_slots, device=device, dtype=dtype)
+        slots_k = torch.zeros(batch, self.n_heads, self.n_slots, dh, device=device, dtype=scan_dtype)
+        slots_v = torch.zeros(batch, self.n_heads, self.n_slots, dh, device=device, dtype=scan_dtype)
+        recency = torch.zeros(batch, self.n_heads, self.n_slots, device=device, dtype=scan_dtype)
         return state, k, v, slots_k, slots_v, recency
 
     def project(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
         batch, time, _ = x.shape
         qkv = self.qkv(x).view(batch, time, 3, self.n_heads, self.d_head)
         q, k, v = qkv.unbind(dim=2)
-        q = F.normalize(q, dim=-1)
-        k = F.normalize(k, dim=-1)
         raw = self.rates(x).view(batch, time, 2, self.n_heads)
+        if q.is_cuda and q.dtype in _LOW_PRECISION:
+            q = F.normalize(q.float(), dim=-1).to(q.dtype)
+            k = F.normalize(k.float(), dim=-1).to(k.dtype)
+            raw = raw.float()
+        else:
+            q = F.normalize(q, dim=-1)
+            k = F.normalize(k, dim=-1)
         beta = torch.sigmoid(raw[:, :, 0])
         gamma = torch.exp(-F.softplus(raw[:, :, 1]))
         return q, k, v, beta, gamma
@@ -218,6 +231,28 @@ class MemoryStrand(nn.Module):
         step0: int,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         """Token order. Read the decayed matrix before writing the new binding."""
+        args = (q, k, v, beta, gamma, state, slots_k, slots_v, recency)
+        if q.is_cuda and q.dtype in _LOW_PRECISION:
+            with torch.autocast(device_type="cuda", enabled=False):
+                fast, recalled, state, slots_k, slots_v, recency = self._run_scan(
+                    *(tensor.float() for tensor in args), step0
+                )
+            return fast.to(q.dtype), recalled.to(q.dtype), state, slots_k, slots_v, recency
+        return self._run_scan(*args, step0)
+
+    def _run_scan(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        beta: Tensor,
+        gamma: Tensor,
+        state: Tensor,
+        slots_k: Tensor,
+        slots_v: Tensor,
+        recency: Tensor,
+        step0: int,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
         from loom.scan import fused_scan
 
         fused = fused_scan(
@@ -334,7 +369,7 @@ class Loom(nn.Module):
         nn.init.normal_(self.embed.weight, std=0.02)
 
     def init_cache(self, batch: int, device: torch.device | None = None) -> LoomCache:
-        device = device or self.embed.weight.device
+        device = torch.device(device) if device is not None else self.embed.weight.device
         dtype = self.embed.weight.dtype
         layers = [layer.init_cache(batch, device, dtype) for layer in self.layers]
         return LoomCache(layers, 0)

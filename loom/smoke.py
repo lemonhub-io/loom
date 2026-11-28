@@ -1,8 +1,13 @@
 """One check: shape, finite logits, promotion writes, no future leak, cache continuation, backward."""
 
+import argparse
+from unittest.mock import patch
+
 import torch
 
-from loom import Loom, LoomConfig
+from loom import Loom, LoomCache, LoomConfig
+from loom.config import resolve_device
+from loom import scan
 
 
 def _close(name: str, left: torch.Tensor, right: torch.Tensor) -> None:
@@ -12,7 +17,32 @@ def _close(name: str, left: torch.Tensor, right: torch.Tensor) -> None:
     raise SystemExit(f"{name} max_abs={gap}")
 
 
+def _loss(logits: torch.Tensor, cache: LoomCache) -> torch.Tensor:
+    # Include the returned cache so the check exercises terminal adjoints too.
+    carried = sum(
+        layer.state.sum() + layer.slots_k.sum() + layer.slots_v.sum()
+        for layer in cache.layers
+    )
+    return logits.square().mean() + 0.01 * carried
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default="cpu", help="cpu, cuda, cuda:N, or auto")
+    parser.add_argument("--require-native", action="store_true")
+    args = parser.parse_args()
+    device = resolve_device(args.device)
+    if device.type == "cuda":
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cuda.matmul.allow_tf32 = False
+        native = scan._load_cuda() if args.require_native else None
+        err = scan._CUDA_ERR
+    else:
+        native = scan._load() if args.require_native else None
+        err = scan._ERR
+    if args.require_native and native is None:
+        raise SystemExit(f"native {device.type} scan unavailable: {err}")
+
     torch.manual_seed(0)
     config = LoomConfig(
         vocab_size=64,
@@ -24,9 +54,9 @@ def main() -> None:
         n_slots=2,
         ffn_mult=2,
     )
-    model = Loom(config)
+    model = Loom(config).to(device)
     model.train()
-    token_ids = torch.randint(0, config.vocab_size, (2, 12))
+    token_ids = torch.randint(0, config.vocab_size, (2, 12), device=device)
 
     logits, cache = model(token_ids)
     if logits.shape != (2, 12, config.vocab_size):
@@ -42,11 +72,18 @@ def main() -> None:
     if not (memory.recency > 0).all():
         raise SystemExit("promotion did not fill the slow cache")
     reference = logits.detach()
-    logits.sum().backward()
+    _loss(logits, cache).backward()
+    if args.require_native and device.type == "cuda":
+        with patch("loom.scan.fused_scan", return_value=None):
+            eager, eager_cache = model(token_ids)
+            grads = torch.autograd.grad(_loss(eager, eager_cache), tuple(model.parameters()))
+        _close("eager CUDA logits", reference, eager)
+        for (name, param), grad in zip(model.named_parameters(), grads):
+            _close(f"eager CUDA gradient {name}", param.grad, grad)
 
     changed = token_ids.clone()
-    changed[:, 8:] = torch.randint(0, config.vocab_size, (2, 4))
-    with torch.no_grad():
+    changed[:, 8:] = torch.randint(0, config.vocab_size, (2, 4), device=device)
+    with torch.inference_mode():
         leaked, _ = model(changed)
         prefix, prefix_cache = model(token_ids[:, :5])
         suffix, _ = model(token_ids[:, 5:], prefix_cache)
