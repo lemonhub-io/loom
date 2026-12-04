@@ -18,11 +18,9 @@ def _close(name: str, left: torch.Tensor, right: torch.Tensor) -> None:
 
 
 def _loss(logits: torch.Tensor, cache: LoomCache) -> torch.Tensor:
-    # Include the returned cache so the check exercises terminal adjoints too.
-    carried = sum(
-        layer.state.sum() + layer.slots_k.sum() + layer.slots_v.sum()
-        for layer in cache.layers
-    )
+    # The final layer supplies terminal gradients. The earlier layer omits them.
+    layer = cache.layers[-1]
+    carried = layer.state.sum() + layer.slots_k.sum() + layer.slots_v.sum()
     return logits.square().mean() + 0.01 * carried
 
 
@@ -44,28 +42,31 @@ def main() -> None:
         raise SystemExit(f"native {device.type} scan unavailable: {err}")
 
     torch.manual_seed(0)
+    # CUDA exercises the row-tiled prefill, a partial checkpoint interval,
+    # and a short prefix that runs through the single-block scan.
+    time = 37 if device.type == "cuda" else 12
     config = LoomConfig(
         vocab_size=64,
-        d_model=32,
+        d_model=128 if device.type == "cuda" else 32,
         n_layers=2,
         n_heads=4,
         local_kernel=3,
         window=4,
-        n_slots=2,
+        n_slots=8 if device.type == "cuda" else 2,
         ffn_mult=2,
     )
     model = Loom(config).to(device)
     model.train()
-    token_ids = torch.randint(0, config.vocab_size, (2, 12), device=device)
+    token_ids = torch.randint(0, config.vocab_size, (2, time), device=device)
 
     logits, cache = model(token_ids)
-    if logits.shape != (2, 12, config.vocab_size):
+    if logits.shape != (2, time, config.vocab_size):
         raise SystemExit(f"shape {tuple(logits.shape)}")
     if not torch.isfinite(logits).all():
         raise SystemExit("nonfinite logits")
     memory = cache.layers[0]
     dh = config.d_model // config.n_heads
-    if memory.length != config.window or cache.step != 12:
+    if memory.length != config.window or cache.step != time:
         raise SystemExit(f"cache length={memory.length} step={cache.step}")
     if memory.state.shape != (2, config.n_heads, dh, dh):
         raise SystemExit(f"state {tuple(memory.state.shape)}")
@@ -82,7 +83,7 @@ def main() -> None:
             _close(f"eager CUDA gradient {name}", param.grad, grad)
 
     changed = token_ids.clone()
-    changed[:, 8:] = torch.randint(0, config.vocab_size, (2, 4), device=device)
+    changed[:, 8:] = torch.randint(0, config.vocab_size, (2, time - 8), device=device)
     with torch.inference_mode():
         leaked, _ = model(changed)
         prefix, prefix_cache = model(token_ids[:, :5])

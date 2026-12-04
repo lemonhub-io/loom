@@ -12,7 +12,10 @@ and takes one optimizer step. It does not write a checkpoint.
 from __future__ import annotations
 
 import argparse
+import math
+import random
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
@@ -21,7 +24,10 @@ import torch.nn.functional as F
 
 from loom import Loom, LoomConfig
 from loom.config import resolve_device
-from loom.data import collate, iter_batches, load_meta, open_shard
+from loom.data import append_key_contrasts, collate, iter_batches, load_meta, open_shard
+from loom.transformer import Transformer, TransformerConfig, preset_config
+
+Model = Loom | Transformer
 
 
 def _recall_positions(supervise: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -32,9 +38,18 @@ def _recall_positions(supervise: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
 
 
 def _recall_loss(
-    chosen: torch.Tensor, target: torch.Tensor, *, accuracy: bool
+    chosen: torch.Tensor, target: torch.Tensor, *, accuracy: bool,
+    anchors: torch.Tensor | None = None, key_contrast: float = 0.0,
 ) -> tuple[torch.Tensor, int, int]:
     loss = F.cross_entropy(chosen, target)
+    if anchors is not None:
+        pairs = anchors.numel()
+        values = torch.stack((target[anchors], target[-pairs:]), dim=-1)
+        original = chosen[anchors].gather(1, values).float()
+        alternate = chosen[-pairs:].gather(1, values).float()
+        margins = torch.cat((original[:, 1] - original[:, 0], alternate[:, 0] - alternate[:, 1]))
+        loss = loss + key_contrast * F.softplus(margins).mean()
+        chosen, target = chosen[:-pairs], target[:-pairs]
     hits = int((chosen.detach().argmax(-1) == target).sum().item()) if accuracy else 0
     return loss, target.numel(), hits
 
@@ -47,20 +62,27 @@ def recall_stats(
 
 
 def _recall_forward(
-    model: Loom,
+    model: Model,
     tokens: torch.Tensor,
     supervise: torch.Tensor,
     device: torch.device,
     *,
     accuracy: bool,
     amp_dtype: torch.dtype | None = None,
+    anchors: torch.Tensor | None = None,
+    key_contrast: float = 0.0,
 ) -> tuple[torch.Tensor, int, int]:
     rows, positions = _recall_positions(supervise)
-    tokens = tokens.to(device)
-    rows, positions = rows.to(device), positions.to(device)
+    target = tokens[rows, positions + 1]
+    if device.type == "cuda":
+        packed = torch.stack((rows, positions, target)).to(device, non_blocking=True)
+        rows, positions, target = packed.unbind()
+        tokens = tokens.to(device, non_blocking=True)
+        if anchors is not None:
+            anchors = anchors.to(device, non_blocking=True)
     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None):
         chosen, _ = model(tokens, logit_positions=(rows, positions))
-        return _recall_loss(chosen, tokens[rows, positions + 1], accuracy=accuracy)
+        return _recall_loss(chosen, target, accuracy=accuracy, anchors=anchors, key_contrast=key_contrast)
 
 
 def _precision_dtype(precision: str, device: torch.device) -> torch.dtype | None:
@@ -100,7 +122,7 @@ def _step(optimizer, scaler) -> None:
         scaler.update()
 
 
-def _adamw(model: Loom, lr: float, weight_decay: float) -> torch.optim.AdamW:
+def _adamw(model: Model, lr: float, weight_decay: float) -> torch.optim.AdamW:
     decay, quiet = [], []
     for param in model.parameters():
         if not param.requires_grad:
@@ -113,6 +135,7 @@ def _adamw(model: Loom, lr: float, weight_decay: float) -> torch.optim.AdamW:
         ],
         lr=lr,
         betas=(0.9, 0.95),
+        fused=model.embed.weight.is_cuda or None,
     )
 
 
@@ -148,12 +171,21 @@ def _probe_indices(offsets: torch.Tensor) -> list[int]:
 
 
 def run_check(
-    root: Path, device: torch.device | None = None, amp_dtype: torch.dtype | None = None
+    root: Path,
+    device: torch.device | None = None,
+    amp_dtype: torch.dtype | None = None,
+    model: Model | None = None,
+    require_native: bool = False,
+    key_contrast: float = 0.0,
 ) -> None:
     device = device or torch.device("cpu")
+    if model is None:
+        torch.manual_seed(0)
+        model = Loom(LoomConfig())
+    model = model.to(device)
     _alignment_probe()
     meta = load_meta(root)
-    if meta["vocab_size"] != LoomConfig.vocab_size:
+    if meta["vocab_size"] != model.config.vocab_size:
         raise SystemExit("vocab mismatch")
     recall = meta["symbols"]["recall"]
     bos = meta["symbols"]["bos"]
@@ -188,14 +220,31 @@ def run_check(
         ):
             raise SystemExit("supervised token is not a recall value")
 
-    torch.manual_seed(0)
-    model = Loom(LoomConfig()).to(device)
     model.train()
+    anchors = None
+    original_count = int(cols.numel())
+    if key_contrast:
+        tokens, supervise, anchors = append_key_contrasts(tokens, supervise, random.Random(0))
+        if anchors is None:
+            raise SystemExit("check batch has no eligible key contrast")
+        rows, cols = supervise.nonzero(as_tuple=True)
+        for anchor, alternate in zip(anchors.tolist(), range(original_count, cols.numel())):
+            left, right = int(rows[anchor]), int(rows[alternate])
+            answer = int(cols[anchor])
+            if (
+                answer != int(cols[alternate])
+                or not torch.equal(tokens[left, :answer - 1], tokens[right, :answer - 1])
+                or tokens[left, answer - 1] == tokens[right, answer - 1]
+                or tokens[left, answer] == tokens[right, answer]
+            ):
+                raise SystemExit("key contrast must share its prefix and change both key and answer")
+        anchors = anchors.to(device)
     opt = _adamw(model, lr=3e-4, weight_decay=0.1)
     scaler = _grad_scaler(amp_dtype)
     started = time.perf_counter()
     loss, count, _hits = _recall_forward(
-        model, tokens, supervise, device, accuracy=False, amp_dtype=amp_dtype
+        model, tokens, supervise, device, accuracy=False, amp_dtype=amp_dtype,
+        anchors=anchors, key_contrast=key_contrast,
     )
     device_tokens = tokens.to(device)
     rows, cols = rows.to(device), cols.to(device)
@@ -203,9 +252,33 @@ def run_check(
         device_type=device.type, dtype=amp_dtype, enabled=amp_dtype is not None
     ):
         logits, _ = model(device_tokens)
-        spec = F.cross_entropy(logits[rows, cols - 1], device_tokens[rows, cols])
+        spec, _n, _hits = _recall_loss(
+            logits[rows, cols - 1], device_tokens[rows, cols], accuracy=False,
+            anchors=anchors, key_contrast=key_contrast,
+        )
+        prefix = device_tokens.shape[1] // 2
+        changed = device_tokens.clone()
+        changed[:, prefix:] = (changed[:, prefix:] + 1) % model.config.vocab_size
+        perturbed, _ = model(changed)
+        torch.testing.assert_close(perturbed[:, :prefix], logits[:, :prefix])
+        if require_native:
+            from unittest.mock import patch
+
+            with patch("loom.scan.fused_scan", return_value=None):
+                eager, _ = model(device_tokens)
+            tolerance = 1e-5 if amp_dtype is None else 3 * torch.finfo(amp_dtype).eps
+            torch.testing.assert_close(eager, logits, atol=tolerance, rtol=tolerance)
+        if key_contrast and isinstance(model, Loom):
+            last = (
+                torch.arange(device_tokens.shape[0], device=device),
+                torch.full((device_tokens.shape[0],), -1, device=device),
+            )
+            _, cache = model(device_tokens[:, :prefix], logit_positions=last)
+            selected, _ = model(device_tokens[:, prefix:], cache, logit_positions=last)
+            tolerance = 1e-5 if amp_dtype is None else 3 * torch.finfo(amp_dtype).eps
+            torch.testing.assert_close(selected, logits[last], atol=tolerance, rtol=tolerance)
     tolerance = 1e-5 if amp_dtype is None else torch.finfo(amp_dtype).eps
-    if count != int(supervise.sum()) or not torch.allclose(loss, spec, atol=tolerance) or not torch.isfinite(loss):
+    if count != original_count or not torch.allclose(loss, spec, atol=tolerance) or not torch.isfinite(loss):
         raise SystemExit(f"recall loss mismatch loss={loss.item()} count={count}")
     _backward(loss, opt, scaler)
     for name, param in model.named_parameters():
@@ -217,13 +290,15 @@ def run_check(
     _step(opt, scaler)
     sec = time.perf_counter() - started
     print(
-        f"ok check loss={loss.item():.4f} pairs={count} width={tokens.shape[1]} "
+        f"ok check model={type(model).__name__} params={sum(p.numel() for p in model.parameters())} "
+        f"loss={loss.item():.4f} pairs={count} width={tokens.shape[1]} "
+        f"key_contrasts={0 if anchors is None else anchors.numel()} "
         f"sec={sec:.1f}"
     )
 
 
 def evaluate(
-    model: Loom, root: Path, episodes: int, batch_episodes: int, seed: int, device: torch.device,
+    model: Model, root: Path, episodes: int, batch_episodes: int, seed: int, device: torch.device,
     amp_dtype: torch.dtype | None = None,
 ) -> tuple[float, float, int]:
     total_loss = 0.0
@@ -250,41 +325,72 @@ def evaluate(
 
 
 def save_checkpoint(
-    path: Path, model: Loom, opt: torch.optim.Optimizer, step: int, config: LoomConfig, scaler=None
+    path: Path, model: Model, opt: torch.optim.Optimizer, step: int, scaler=None
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
         "step": step,
-        "config": asdict(config),
+        "architecture": "loom" if isinstance(model, Loom) else "transformer",
+        "config": asdict(model.config),
         "model": model.state_dict(),
         "optim": opt.state_dict(),
     }
     if scaler is not None:
         checkpoint["scaler"] = scaler.state_dict()
-    torch.save(checkpoint, path)
+    pending = path.with_name(path.name + ".tmp")
+    torch.save(checkpoint, pending)
+    pending.replace(path)
 
 
-def train(args: argparse.Namespace) -> None:
+def _make_model(args: argparse.Namespace, checkpoint: dict | None = None) -> Model:
+    if checkpoint is not None:
+        architecture = checkpoint.get("architecture", "loom")
+        if args.model is not None and args.model != architecture:
+            raise SystemExit(f"checkpoint architecture is {architecture}")
+        if architecture == "transformer":
+            return Transformer(TransformerConfig(**checkpoint["config"]))
+        return Loom(LoomConfig(**checkpoint["config"]))
+    if args.model == "transformer":
+        return Transformer(preset_config(args.preset))
+    if args.preset == "2m":
+        return Loom(LoomConfig(d_model=160, n_heads=5, n_layers=5, ffn_mult=3))
+    if args.preset == "8m":
+        return Loom(LoomConfig(d_model=256, n_heads=8, n_layers=8, ffn_mult=3))
+    return Loom(LoomConfig())
+
+
+def _require_native(model: Model, device: torch.device) -> None:
+    from loom import scan
+
+    if not isinstance(model, Loom) or device.type != "cuda":
+        raise SystemExit("--require-native needs Loom on CUDA")
+    if scan._load_cuda() is None:
+        raise SystemExit(f"native CUDA scan could not load: {scan._CUDA_ERR}")
+
+
+def train(args: argparse.Namespace, *, before_shard: Callable[[Path], None] | None = None) -> None:
     root = args.data
     meta = load_meta(root)
     device = resolve_device(args.device)
     amp_dtype = _precision_dtype(args.precision, device)
-    if args.resume is not None:
-        ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
-        config = LoomConfig(**ckpt["config"])
-    else:
-        ckpt = None
-        config = LoomConfig()
-    if meta["vocab_size"] != config.vocab_size:
-        raise SystemExit("vocab mismatch")
+    ckpt = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     torch.manual_seed(args.seed)
-    model = Loom(config).to(device)
+    model = _make_model(args, ckpt)
+    if meta["vocab_size"] != model.config.vocab_size:
+        raise SystemExit("vocab mismatch")
+    if args.require_native:
+        _require_native(model, device)
+    model = model.to(device)
     opt = _adamw(model, args.lr, args.weight_decay)
     scaler = _grad_scaler(amp_dtype)
     step = 0
     if ckpt is not None:
         model.load_state_dict(ckpt["model"])
-        opt.load_state_dict(ckpt["optim"])
+        optim_state = ckpt["optim"]
+        for group in optim_state["param_groups"]:
+            group["fused"] = opt.defaults["fused"]
+            group["foreach"] = opt.defaults["foreach"]
+        opt.load_state_dict(optim_state)
         if scaler is not None and "scaler" in ckpt:
             scaler.load_state_dict(ckpt["scaler"])
         step = int(ckpt["step"])
@@ -292,25 +398,36 @@ def train(args: argparse.Namespace) -> None:
         raise SystemExit("pass --steps")
     params = sum(p.numel() for p in model.parameters())
     print(
-        f"params={params} device={device} precision={args.precision} step={step} steps={args.steps} "
-        f"batch={args.batch} data={root}"
+        f"model={type(model).__name__} params={params} device={device} "
+        f"precision={args.precision} step={step} steps={args.steps} "
+        f"batch={args.batch} data={root} key_contrast={args.key_contrast}"
     )
     if step >= args.steps:
         raise SystemExit(f"checkpoint step {step} is already at {args.steps}")
     model.train()
     epoch = 0
+    dataset_tokens = 0
+    started = time.perf_counter()
     while step < args.steps:
         progress = False
-        for tokens, supervise, _lengths in iter_batches(root, "train", args.batch, args.seed + epoch):
+        for tokens, supervise, lengths in iter_batches(
+            root, "train", args.batch, args.seed + epoch, before_shard=before_shard
+        ):
             progress = True
             step += 1
+            dataset_tokens += sum(lengths)
             warmup = args.warmup
             scale = 1.0 if warmup < 1 else min(1.0, step / warmup)
             _set_lr(opt, args.lr * scale)
             log_step = step == 1 or step % args.log_every == 0 or step == args.steps
+            anchors = None
+            if args.key_contrast:
+                rng = random.Random(args.seed + step)
+                tokens, supervise, anchors = append_key_contrasts(tokens, supervise, rng)
             opt.zero_grad(set_to_none=True)
             loss, count, hits = _recall_forward(
-                model, tokens, supervise, device, accuracy=log_step, amp_dtype=amp_dtype
+                model, tokens, supervise, device, accuracy=log_step, amp_dtype=amp_dtype,
+                anchors=anchors, key_contrast=args.key_contrast,
             )
             if not torch.isfinite(loss):
                 raise SystemExit(f"nonfinite loss at step {step}")
@@ -318,11 +435,14 @@ def train(args: argparse.Namespace) -> None:
             torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
             _step(opt, scaler)
             if log_step:
+                loss_value = loss.item()
+                seconds = time.perf_counter() - started
                 print(
-                    f"step={step} loss={loss.item():.4f} acc={hits / count:.3f} "
-                    f"pairs={count} lr={args.lr * scale:.2e}"
+                    f"step={step} loss={loss_value:.4f} acc={hits / count:.3f} "
+                    f"pairs={count} lr={args.lr * scale:.2e} elapsed_s={seconds:.2f} "
+                    f"dataset_tok_s={dataset_tokens / seconds:.0f}"
                 )
-            if args.val_every and step % args.val_every == 0:
+            if args.val_every and (step % args.val_every == 0 or step == args.steps):
                 val_loss, val_acc, val_count = evaluate(
                     model, root, args.val_episodes, args.batch, args.seed + 10_000, device, amp_dtype
                 )
@@ -330,7 +450,7 @@ def train(args: argparse.Namespace) -> None:
                     f"val step={step} loss={val_loss:.4f} acc={val_acc:.3f} pairs={val_count}"
                 )
             if step % args.save_every == 0 or step == args.steps:
-                save_checkpoint(args.ckpt, model, opt, step, config, scaler)
+                save_checkpoint(args.ckpt, model, opt, step, scaler)
             if step >= args.steps:
                 break
         if not progress:
@@ -338,7 +458,7 @@ def train(args: argparse.Namespace) -> None:
         epoch += 1
 
 
-def main() -> None:
+def main(*, before_shard: Callable[[Path], None] | None = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("data/kv"))
     parser.add_argument("--steps", type=int, default=None)
@@ -355,18 +475,31 @@ def main() -> None:
     parser.add_argument("--ckpt", type=Path, default=Path("runs/kv/last.pt"))
     parser.add_argument("--resume", type=Path, default=None)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--key-contrast", type=float, default=0.0, metavar="WEIGHT")
+    parser.add_argument("--model", choices=("loom", "transformer"))
+    parser.add_argument("--preset", choices=("2m", "8m"))
+    parser.add_argument("--require-native", action="store_true")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:N")
     parser.add_argument("--precision", choices=("fp32", "fp16", "bf16"), default="fp32")
     args = parser.parse_args()
     if args.batch < 1:
         raise SystemExit("batch must be at least 1")
+    if not math.isfinite(args.key_contrast) or args.key_contrast < 0:
+        raise SystemExit("--key-contrast must be finite and nonnegative")
     if args.check:
         device = resolve_device(args.device)
-        run_check(args.data, device, _precision_dtype(args.precision, device))
+        torch.manual_seed(args.seed)
+        model = _make_model(args)
+        if args.require_native:
+            _require_native(model, device)
+        run_check(
+            args.data, device, _precision_dtype(args.precision, device), model,
+            args.require_native, args.key_contrast,
+        )
         return
     if args.steps is None:
         raise SystemExit("pass --steps, or --check")
-    train(args)
+    train(args, before_shard=before_shard)
 
 
 if __name__ == "__main__":

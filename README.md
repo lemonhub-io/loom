@@ -53,10 +53,6 @@ Default sizes (`D=128`, `H=4`, `L=4`, `K=7`, `W=32`, `M=8`): about 15k floats pe
 
 Residual stream and SwiGLU from the Transformer. Local strand is a plain causal convolution. The fast state is the gated delta rule. The slow bank is a small explicit cache filled on reconstruction miss, not a second attention mixed into the window.
 
-## Not in this prototype
-
-The matrix recurrence is still sequential. A parallel scan has to match that order.
-
 ## Data
 
 `python -m loom.synth` writes 2,000,000 training recalls and 10,000 validation recalls to `data/kv/`. That directory is not committed.
@@ -73,9 +69,15 @@ Shards are `train-*.pt` and `val-*.pt` with `tokens` (uint8), `loss` (uint8), an
 
 The model is the default `LoomConfig`. The window is 32, so a delay gap is outside the copy span, and there are 8 slots, so a long episode does not fit in the slow cache.
 
+`--preset 8m` uses 8 layers of width 256 with 8 heads and 8,016,536 parameters. It keeps the 32-dimensional CUDA head size.
+
 `--val-every 50` scores 32 validation episodes and prints recall accuracy. `--resume runs/kv/last.pt` restores the weights and the step count. The data order starts again. Checkpoints are not committed.
 
 `python -m loom.train --check` confirms the answer alignment on two real episodes and takes one optimizer step.
+
+`--key-contrast 0.5` adds paired recall queries to training. Each pair shares a prefix and asks for two different current bindings, excluding the most recent write and keys already recalled since their last write. Both answers receive cross-entropy supervision. The added ranking loss rewards each query for preferring its own answer over the other query's answer. Existing shards can be used directly. Validation keeps the ordinary recall objective.
+
+When `forward(..., logit_positions=(rows, times))` requests selected logits, Loom computes only those positions through the final layer's read projections and FFN. For sparse requests, it gathers only the needed final-layer attention windows. The recurrent scan and cache still consume the full chunk.
 
 ## CUDA
 
@@ -83,12 +85,18 @@ Install an NVIDIA driver and a CUDA-enabled PyTorch build. [PyTorch installation
 
 The fused scan also needs a CUDA toolkit with `nvcc`, a compatible host C++ compiler, and Ninja. After installing PyTorch, install Loom with `python -m pip install -e ".[cuda]"`. The extension builds on first use. If compilation is unavailable, Loom uses the PyTorch scan on the same CUDA device.
 
+Set `LOOM_CUDA_EXTENSION` to the path of a prebuilt Loom scan extension to load it directly. The build must match the runtime's Python and PyTorch ABIs and target GPU architecture.
+
 ```sh
 python -m loom.train --device cuda:0 --precision bf16 --data data/kv --steps 200
 python -m loom.smoke --device cuda:0 --require-native
 ```
 
 Training defaults to `--device auto --precision fp32`. Choose `fp16` for CUDA mixed precision with gradient scaling, or `bf16` on supported GPUs. The recurrent state and slot cache use FP32 in both mixed-precision modes. The CUDA smoke check compares fused logits and parameter gradients with the PyTorch CUDA scan and checks cache continuation.
+
+The single-block CUDA scan keeps the live state in shared memory when it fits. With the default head and slot sizes, training saves a checkpoint every four tokens and replays the intervening writes during backward. Larger states use a checkpoint at each token when the replay buffer exceeds the shared-memory budget.
+
+For 32-wide heads with four-token checkpoints, chunks of at least 32 tokens can use a row-tiled scan when the batch and head grid would leave streaming multiprocessors idle. Eight blocks per batch/head pair advance the fast matrix rows in registers. The slot scan consumes their per-token errors in token order. Backward propagates the slot gradients first, then sweeps the matrix rows in parallel and reduces their gradient contributions without atomics. Short chunks and wider grids use the single-block scan.
 
 ## Check
 

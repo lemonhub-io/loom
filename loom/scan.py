@@ -618,6 +618,19 @@ def _load():
 def _load_cuda():
     global _CUDA_ERR
     try:
+        import os
+
+        prebuilt = os.environ.get("LOOM_CUDA_EXTENSION")
+        if prebuilt:
+            import importlib.util
+
+            spec = importlib.util.spec_from_file_location("loom_scan_cuda", prebuilt)
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"cannot load prebuilt CUDA scan at {prebuilt}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
         from torch.utils.cpp_extension import load
 
         sources = Path(__file__).with_name("csrc")
@@ -639,8 +652,8 @@ class _FusedScan(torch.autograd.Function):
             q, k, v, beta, gamma, state, slots_k, slots_v, recency,
             step0, alpha, tau, scale, True,
         )
-        fast, recalled, state_o, sk_o, sv_o, rec_o, state_seq, sk_seq, sv_seq, rec_seq = out
-        ctx.save_for_backward(q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq)
+        fast, recalled, state_o, sk_o, sv_o, rec_o, *history = out
+        ctx.save_for_backward(q, k, v, beta, gamma, *history)
         ctx.ext = ext
         ctx.params = (alpha, tau, scale)
         ctx.set_materialize_grads(False)
@@ -649,7 +662,7 @@ class _FusedScan(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, g_fast, g_recalled, g_state, g_sk, g_sv, _g_rec):
-        q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq = ctx.saved_tensors
+        q, k, v, beta, gamma, *history = ctx.saved_tensors
 
         def densify(grad, like):
             if grad is None:
@@ -658,15 +671,19 @@ class _FusedScan(torch.autograd.Function):
 
         g_fast = densify(g_fast, q)
         g_recalled = densify(g_recalled, q)
-        state_shape = (q.shape[0], q.shape[2], q.shape[3], q.shape[3])
-        slot_shape = (q.shape[0], q.shape[2], sk_seq.shape[3], q.shape[3])
-        g_state = q.new_zeros(state_shape) if g_state is None else g_state.contiguous()
-        g_sk = q.new_zeros(slot_shape) if g_sk is None else g_sk.contiguous()
-        g_sv = q.new_zeros(slot_shape) if g_sv is None else g_sv.contiguous()
+        if q.is_cuda:
+            cache_grads = tuple(grad.contiguous() if grad is not None else None for grad in (g_state, g_sk, g_sv))
+        else:
+            state_seq, sk_seq = history[:2]
+            state_shape = state_seq.shape[:2] + state_seq.shape[3:]
+            slot_shape = sk_seq.shape[:2] + sk_seq.shape[3:]
+            cache_grads = (
+                q.new_zeros(state_shape) if g_state is None else g_state.contiguous(),
+                q.new_zeros(slot_shape) if g_sk is None else g_sk.contiguous(),
+                q.new_zeros(slot_shape) if g_sv is None else g_sv.contiguous(),
+            )
         gq, gk, gv, gb, gg, gs, gsk, gsv = ctx.ext.scan_backward(
-            q, k, v, beta, gamma, state_seq, sk_seq, sv_seq, rec_seq,
-            g_fast, g_recalled, g_state, g_sk, g_sv,
-            *ctx.params,
+            q, k, v, beta, gamma, *history, g_fast, g_recalled, *cache_grads, *ctx.params,
         )
         return None, gq, gk, gv, gb, gg, gs, gsk, gsv, None, None, None, None, None
 

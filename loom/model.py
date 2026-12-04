@@ -48,9 +48,8 @@ class RMSNorm(nn.Module):
 
 
 class SwiGLU(nn.Module):
-    def __init__(self, d_model: int, mult: int):
+    def __init__(self, d_model: int, hidden: int):
         super().__init__()
-        hidden = mult * d_model
         self.up = nn.Linear(d_model, hidden * 2)
         self.down = nn.Linear(hidden, d_model)
 
@@ -91,13 +90,17 @@ class LocalStrand(nn.Module):
     def init_cache(self, batch: int, device: torch.device, dtype: torch.dtype) -> Tensor:
         return torch.zeros(batch, self.kernel - 1, self.dw.in_channels, device=device, dtype=dtype)
 
-    def chunk(self, x: Tensor, cache: Tensor) -> tuple[Tensor, Tensor]:
+    def chunk(
+        self, x: Tensor, cache: Tensor, positions: tuple[Tensor, Tensor] | None = None
+    ) -> tuple[Tensor, Tensor]:
         # ``cache`` is the previous K-1 normalized inputs, so the left edge
         # matches stepping one token at a time. Grouped conv lives on the module.
         seq = torch.cat([cache, x], dim=1)
         y = self.dw(seq.transpose(1, 2)).transpose(1, 2)
         keep = self.kernel - 1
         new_cache = seq[:, -keep:].clone() if keep else cache
+        if positions is not None:
+            y = y[positions]
         return self.pw(F.silu(y)), new_cache
 
 
@@ -168,7 +171,8 @@ class MemoryStrand(nn.Module):
         return q, k, v, beta, gamma
 
     def window_chunk(
-        self, q: Tensor, k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, length: int
+        self, q: Tensor, k: Tensor, v: Tensor, k_cache: Tensor, v_cache: Tensor, length: int,
+        positions: tuple[Tensor, Tensor] | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, int]:
         """Read up to W queries with one shared K/V block of at most 2W - 1 tokens."""
         batch, time, heads, dim = q.shape
@@ -188,6 +192,13 @@ class MemoryStrand(nn.Module):
             new_k, new_v = F.pad(keys, pad), F.pad(values, pad)
         else:
             new_k, new_v = keys, values
+
+        if q.is_cuda and q.dtype in _LOW_PRECISION:
+            # Keep the working windows in the projection dtype before unfolding.
+            keys, values = keys.to(q.dtype), values.to(q.dtype)
+        if positions is not None and positions[0].numel() * min(width, count) <= batch * time:
+            copied = self._selected_window(q, keys, values, prefix, positions)
+            return copied, new_k, new_v, min(count, width)
 
         history = prefix if time <= width else width - 1
         left = history - prefix
@@ -215,7 +226,26 @@ class MemoryStrand(nn.Module):
             scores = scores.masked_fill(missing[None, :, None, None, :], float("-inf"))
         weights = torch.softmax(scores, dim=-1)
         copied = (weights @ value_blocks).transpose(2, 3).reshape(batch, time + right, heads, dim)
-        return copied[:, :time], new_k, new_v, min(count, width)
+        copied = copied[:, :time]
+        if positions is not None:
+            copied = copied[positions]
+        return copied, new_k, new_v, min(count, width)
+
+    def _selected_window(
+        self, q: Tensor, keys: Tensor, values: Tensor, prefix: int,
+        positions: tuple[Tensor, Tensor],
+    ) -> Tensor:
+        query = q[positions]
+        rows, times = positions
+        width = min(self.window, keys.shape[1])
+        distances = torch.arange(width - 1, -1, -1, device=q.device)
+        columns = prefix + times.remainder(q.shape[1]).unsqueeze(-1) - distances
+        lookup = (rows.unsqueeze(-1), columns.clamp_min(0))
+        selected_keys = keys[lookup].transpose(-3, -2)
+        selected_values = values[lookup].transpose(-3, -2)
+        scores = (query.unsqueeze(-2) @ selected_keys.transpose(-2, -1)).squeeze(-2) * self.attn_scale
+        scores = (scores + self.rel_bias[distances]).masked_fill(columns.unsqueeze(-2) < 0, float("-inf"))
+        return (torch.softmax(scores, dim=-1).unsqueeze(-2) @ selected_values).squeeze(-2)
 
     def scan(
         self,
@@ -320,7 +350,7 @@ class LoomBlock(nn.Module):
         self.memory = MemoryStrand(d_model, config.n_heads, config.window, config.n_slots)
         self.gate = nn.Linear(d_model, 3)
         self.norm_ffn = RMSNorm(d_model)
-        self.ffn = SwiGLU(d_model, config.ffn_mult)
+        self.ffn = SwiGLU(d_model, d_model * config.ffn_mult)
         nn.init.zeros_(self.gate.weight)
         nn.init.zeros_(self.gate.bias)
 
@@ -337,18 +367,24 @@ class LoomBlock(nn.Module):
             recency=recency,
         )
 
-    def chunk(self, x: Tensor, cache: LayerCache, step0: int) -> tuple[Tensor, LayerCache]:
+    def chunk(
+        self, x: Tensor, cache: LayerCache, step0: int,
+        positions: tuple[Tensor, Tensor] | None = None,
+    ) -> tuple[Tensor, LayerCache]:
         normed = self.norm_mix(x)
-        local_y, conv = self.local.chunk(normed, cache.conv)
+        local_y, conv = self.local.chunk(normed, cache.conv, positions)
         q, k, v, beta, gamma = self.memory.project(normed)
         copied, k_cache, v_cache, length = self.memory.window_chunk(
-            q, k, v, cache.k, cache.v, cache.length
+            q, k, v, cache.k, cache.v, cache.length, positions
         )
         fast, recalled, state, slots_k, slots_v, recency = self.memory.scan(
             q, k, v, beta, gamma, cache.state, cache.slots_k, cache.slots_v, cache.recency, step0
         )
-        state_y = self.memory.state_out(fast.reshape(x.shape[0], x.shape[1], -1))
-        copy_y = self.memory.copy_out((copied + recalled).reshape(x.shape[0], x.shape[1], -1))
+        if positions is not None:
+            x, normed = x[positions], normed[positions]
+            fast, recalled = fast[positions], recalled[positions]
+        state_y = self.memory.state_out(fast.flatten(-2))
+        copy_y = self.memory.copy_out((copied + recalled).flatten(-2))
         gates = torch.sigmoid(self.gate(normed))
         mixed = gates[..., 0:1] * local_y + gates[..., 1:2] * state_y + gates[..., 2:3] * copy_y
         y = x + mixed
@@ -391,10 +427,17 @@ class Loom(nn.Module):
             raise ValueError("cache batch does not match token_ids")
         hidden = self.embed(token_ids)
         layers: list[LayerCache] = []
-        for layer, layer_cache in zip(self.layers, cache.layers):
-            hidden, layer_cache = layer.chunk(hidden, layer_cache, cache.step)
+        selected = None
+        if logit_positions is not None and all(
+            index.dtype in (torch.int32, torch.int64) for index in logit_positions
+        ):
+            rows, times = logit_positions
+            selected = torch.broadcast_tensors(rows.to(hidden.device), times.to(hidden.device))
+        for index, (layer, layer_cache) in enumerate(zip(self.layers, cache.layers)):
+            positions = selected if index == len(self.layers) - 1 else None
+            hidden, layer_cache = layer.chunk(hidden, layer_cache, cache.step, positions)
             layers.append(layer_cache)
-        if logit_positions is not None:
+        if logit_positions is not None and (selected is None or not self.layers):
             hidden = hidden[logit_positions]
         logits = self.head(self.norm(hidden))
         return logits, LoomCache(layers, cache.step + time)

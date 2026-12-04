@@ -2,6 +2,7 @@
 #include <torch/csrc/utils/pybind.h>
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 std::vector<at::Tensor> scan_forward_cuda(
@@ -12,10 +13,10 @@ std::vector<at::Tensor> scan_forward_cuda(
 
 std::vector<at::Tensor> scan_backward_cuda(
     const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
-    const at::Tensor& beta, const at::Tensor& gamma, const at::Tensor& state_history,
-    const at::Tensor& key_history, const at::Tensor& value_history, const at::Tensor& recency_history,
-    const at::Tensor& grad_fast, const at::Tensor& grad_recalled, const at::Tensor& grad_state,
-    const at::Tensor& grad_slots_k, const at::Tensor& grad_slots_v,
+    const at::Tensor& beta, const at::Tensor& gamma, const at::Tensor& checkpoints,
+    const at::Tensor& tape, const at::Tensor& victims, const at::Tensor& grad_fast,
+    const at::Tensor& grad_recalled, const std::optional<at::Tensor>& grad_state,
+    const std::optional<at::Tensor>& grad_slots_k, const std::optional<at::Tensor>& grad_slots_v,
     double alpha, double tau, double scale);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
